@@ -236,7 +236,8 @@ const formatDuration = (ms) => {
                     </div>
                     <div class="form-col form-group">
                         <label class="form-label">指定 daemon</label>
-                        <select class="form-select" v-model="form.daemonId">
+                        <!-- form-select 只是加箭头的修饰类，边框圆角在 form-input 上，两个要一起用 -->
+                        <select class="form-input form-select" v-model="form.daemonId">
                             <option value="">自动选择（在途任务最少的）</option>
                             <option v-for="item in daemonList" :key="item.daemonId" :value="item.daemonId">
                                 {{ item.daemonId }}
