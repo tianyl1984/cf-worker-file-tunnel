@@ -1,7 +1,10 @@
 # file-tunnel-daemon
 
 部署在外网服务器上的守护进程。与 cloudflare worker 保持 WebSocket 长连接，接收 worker 下发的
-下载指令，在本机把文件拉下来后直传 R2，再把对象键回报给 worker 生成下载地址。
+下载指令，在本机把文件拉下来后直传 R2，再把**公开下载地址**回报给 worker 展示给用户。
+
+桶的凭据与公开地址都只配在这里，worker 不接触对象存储。因此 `r2.public_base_url` 必填：
+桶要开好公开访问（自定义域名或 r2.dev），否则用户拿到的链接打不开。
 
 ## 快速开始
 

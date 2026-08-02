@@ -168,16 +168,32 @@ func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
 	}
 
 	r.progress(t.TaskID, protocol.StageUpload, 0, dlResult.Size)
-	if err := r.up.UploadFile(ctx, dlResult.Path, key, contentType); err != nil {
+	// 分片是并发上传的，回调来自多个 goroutine，用 throttler 串行化并按间隔节流。
+	uploadProgress := newThrottler(r.cfg.ProgressInterval.Std())
+	err = r.up.Upload(ctx, uploader.UploadInput{
+		LocalPath:   dlResult.Path,
+		Key:         key,
+		ContentType: contentType,
+		Filename:    filenameOf(t),
+		OnProgress: func(transferred, total int64) {
+			if uploadProgress.allow() {
+				r.progress(t.TaskID, protocol.StageUpload, transferred, total)
+			}
+		},
+	})
+	if err != nil {
 		log.Error("上传失败", "key", key, "err", err)
 		r.report(t.TaskID, nil, time.Since(start), err)
 		return
 	}
 	r.progress(t.TaskID, protocol.StageUpload, dlResult.Size, dlResult.Size)
 
-	log.Info("任务完成", "key", key, "size", dlResult.Size, "elapsed", time.Since(start))
+	// 下载地址由 daemon 拼出来回报，worker 不需要知道桶的存在。
+	downloadURL := r.up.PublicURL(key)
+	log.Info("任务完成", "key", key, "size", dlResult.Size, "url", downloadURL, "elapsed", time.Since(start))
 	r.report(t.TaskID, &protocol.Result{
 		OK:          true,
+		URL:         downloadURL,
 		Key:         key,
 		Size:        dlResult.Size,
 		ContentType: contentType,

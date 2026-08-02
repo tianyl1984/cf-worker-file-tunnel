@@ -7,8 +7,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -54,6 +56,9 @@ type R2Config struct {
 	SecretAccessKey string `yaml:"secret_access_key"`
 	// KeyPrefix 对象键前缀，worker 未指定 key 时使用。
 	KeyPrefix string `yaml:"key_prefix"`
+	// PublicBaseURL 桶的公开访问前缀，例如 https://files.example.com 或 r2.dev 的地址。
+	// 上传完成后 daemon 用它拼出下载地址回报给 worker——worker 自己不访问对象存储。
+	PublicBaseURL string `yaml:"public_base_url"`
 	// PartSize 分片上传的分片大小（字节）。
 	PartSize int64 `yaml:"part_size"`
 	// Concurrency 单个文件分片上传的并发数。
@@ -123,6 +128,8 @@ func Load(path string) (*Config, error) {
 	if cfg.R2.Endpoint == "" && cfg.R2.AccountID != "" {
 		cfg.R2.Endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.R2.AccountID)
 	}
+	// 下载地址是 <前缀>/<对象键> 直接拼出来的，末尾多一个斜杠会拼出双斜杠
+	cfg.R2.PublicBaseURL = strings.TrimRight(cfg.R2.PublicBaseURL, "/")
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -143,6 +150,7 @@ func applyEnv(cfg *Config) {
 	setStr(&cfg.R2.AccessKeyID, "FTD_R2_ACCESS_KEY_ID")
 	setStr(&cfg.R2.SecretAccessKey, "FTD_R2_SECRET_ACCESS_KEY")
 	setStr(&cfg.R2.KeyPrefix, "FTD_R2_KEY_PREFIX")
+	setStr(&cfg.R2.PublicBaseURL, "FTD_R2_PUBLIC_BASE_URL")
 
 	setStr(&cfg.Download.TempDir, "FTD_TEMP_DIR")
 	setInt(&cfg.Download.MaxConcurrency, "FTD_MAX_CONCURRENCY")
@@ -188,6 +196,12 @@ func (c *Config) Validate() error {
 	}
 	if c.R2.AccessKeyID == "" || c.R2.SecretAccessKey == "" {
 		errs = append(errs, errors.New("r2.access_key_id / r2.secret_access_key 未配置"))
+	}
+	// 没有它就拼不出下载地址，任务做完了用户也拿不到文件，所以是必填
+	if c.R2.PublicBaseURL == "" {
+		errs = append(errs, errors.New("r2.public_base_url 未配置（桶的公开访问地址，用于生成下载链接）"))
+	} else if u, err := url.Parse(c.R2.PublicBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		errs = append(errs, errors.New("r2.public_base_url 必须是 http/https 开头的完整地址"))
 	}
 	if c.Download.MaxConcurrency <= 0 {
 		errs = append(errs, errors.New("download.max_concurrency 必须大于 0"))

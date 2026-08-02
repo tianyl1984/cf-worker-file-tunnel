@@ -28,26 +28,33 @@
                       file-tunnel-daemon（外网服务器）
                             │ 1. 从源站下载到本地临时文件
                             │ 2. 通过 S3 兼容接口直传 R2（不经过 worker）
-                            │ 3. 把对象键 + 大小回报给 worker
+                            │ 3. 把下载地址 + 大小回报给 worker
                             ▼
-                      cf-worker 生成下载地址 ──> 浏览器
+                      cf-worker 保存并展示地址 ──> 浏览器
+                                                    │
+                                                    └── 点击下载：直连 R2 公开域名
 ```
 
-两个关键设计决定：
+三个关键设计决定：
 
 - **指令下发走 WebSocket 长连接**，daemon 主动连接 worker。服务器不需要暴露入站端口，
   worker 侧由 Durable Object 持有连接实现实时推送。
 - **文件直传 R2，不经过 worker**。worker 有请求体大小和 CPU 时间限制，大文件走不通；
   daemon 用 S3 协议 + 分片上传，只把结果回报给 worker。
+- **worker 完全不依赖对象存储**：没有 R2 binding，也没有桶的凭据。桶的地址与密钥只配在 daemon
+  （`r2.public_base_url` 等），下载地址由 daemon 拼好随 `result` 回报，worker 只负责存和展示，
+  用户下载时直连桶的公开域名，流量不过 worker。
+  代价是桶必须开公开访问，且任务记录删掉后桶里的文件不会跟着删（交给 R2 生命周期规则）。
 
 ## 当前进度
 
-- `cf-worker/`：脚手架已就绪（鉴权、路由分发、KV 读写）。
-  daemon 长连接已打通：`DaemonHub`（Durable Object）+ `/api/daemon/ws` 接入点 + `daemonList` 接口，
-  首页展示在线 daemon 列表。`server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
-- `file-tunnel-daemon/`：Go 项目骨架已完成并可编译运行（连接、下载、上传、任务编排、配置、测试）。
-- **尚未实现**：任务提交与查询接口（`task` / `cancel` 的下发、`progress` / `result` 的落库）、
-  R2 binding 与下载地址生成、前端提交页面。
+主链路已经跑通：首页提交源地址 -> worker 下发给 daemon -> daemon 下载并直传 R2 ->
+进度实时回报 -> 完成后前端出现下载按钮，点击直接从 R2 公开域名下载。
+
+- `cf-worker/`：鉴权、路由分发、KV 读写、daemon 长连接（`DaemonHub`）、任务提交/列表/取消/删除。
+  `server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
+- `file-tunnel-daemon/`：连接、下载、上传（含分片上传进度、下载地址生成）、任务编排、配置、测试都已完成。
+- 可以再做的：任务记录的定期清理（现在只能手动删）、下载失败的自动重试、R2 对象的过期策略。
 
 ## cf-worker
 
@@ -73,7 +80,7 @@ bun run deploy   # 构建并发布
   - 程序调用（含 daemon）：URL 查询参数 `?token=xxx`，与 KV `authdata` 的 `api-token`（逗号分隔）比对。
 - KV 绑定两个：`authdata`（登录态、token、auth_server 地址）、`data`（业务数据）。
   读写业务数据用 `util.getEnvData` / `util.saveEnvData`，它们自动做 JSON 序列化。
-- daemon 长连接在 `server/daemonHub.js`：`DaemonHub` 这个 Durable Object 全局只有一个实例
+- daemon 长连接与任务状态都在 `server/daemonHub.js`：`DaemonHub` 这个 Durable Object 全局只有一个实例
   （`idFromName('hub')`），所有 daemon 都连它，**在线列表就是它当前持有的连接集合**，不另外存 KV。
   - `/api/daemon/ws` 是唯一不走 `service.js` 分发的 `/api` 路径（WebSocket 升级不是 JSON 接口），
     在 `index.js` 里显式转发给 hub。
@@ -83,6 +90,16 @@ bun run deploy   # 构建并发布
   - `hello` 里的 `daemon_id` 是身份主键：同名 daemon 重连时会踢掉旧连接（close code 4000），
     避免断线残留导致在线列表出现重复。没握手的连接不计入在线。
   - 改 DO 类名或新增 DO 时，`wrangler.jsonc` 的 `migrations` 要追加一条新 tag。
+- **任务状态存在 DO 自带的 SQLite 里，不是 KV**（`tasks` 表，建表语句在 DaemonHub 构造函数里，
+  必须保持幂等，因为换入时会重新执行）。原因：进度上报很频繁，KV 单键 1 次/秒的写限制扛不住；
+  而且任务下发与回报本来就都经过这个 DO，状态放在这里天然串行，不会有并发写冲突。
+  改表结构时注意线上已有数据，加列要用 `ALTER TABLE ... ADD COLUMN`，不能直接改建表语句。
+- 任务状态机：`queued`（没有可用 daemon，排队）-> `dispatched` -> `running` -> `success` / `failed`，
+  非终态可转 `canceled`。已取消的任务不会被后到的 `progress` / 失败 `result` 拉回运行态。
+  daemon 上线（`hello`）时会把 `queued` 的任务补发给它。
+- **worker 里不要出现 R2 binding 或任何桶相关的配置**。`tasks.download_url` 存的是 daemon 回报的
+  完整外部地址，前端直接拿它当 `<a href>`。想加「下载前鉴权」这类需求，也应该走 R2 的签名 URL
+  由 daemon 生成，而不是让 worker 去代理文件流。
 - `wrangler.jsonc` 的 `assets.run_worker_first` 列出了必须先进 worker 的路径。
   **新增非 `/api` 前缀的服务端路径时要同步加进这个数组**，否则会被静态资源处理掉。
 
@@ -118,6 +135,13 @@ internal/task/        任务编排：并发控制、取消、下载 -> 上传 ->
   取值时调 `.Std()`。
 - 密钥（worker token、R2 access key）只从 `FTD_` 环境变量读，不写进配置文件。
   日志里打 URL 前要过 `redactURL` 抹掉 token。
+- 下载地址由 daemon 生成（`uploader.PublicURL` = `r2.public_base_url` + 转义后的对象键），
+  随 `result` 的 `url` 字段回报。因为文件是直接从桶下载的，`Content-Disposition: attachment`
+  必须在**上传时**就写到对象上，否则浏览器会内联打开而不是保存。
+- 上传进度是「读出来准备发」的量（`uploader/progress.go` 包住文件统计 `ReadAt`），
+  比实际发出去的略微超前，分片重试还会重复读，所以回调里按文件总大小做了截断。
+  想换成精确值就得自己拆 multipart upload，不值当。回调来自多个分片 goroutine，
+  runner 侧用 `throttler` 串行化并按 `download.progress_interval` 节流。
 - 任务用的是自己的 `context.Background()` 派生 ctx，**不挂在连接 ctx 上**：
   断线时在途任务继续跑，回报消息留在发送队列里，重连后补发。
 - 注释和错误信息用中文，与 `cf-worker` 侧保持一致。

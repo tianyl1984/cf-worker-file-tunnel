@@ -29,6 +29,10 @@ r2:
   secret_access_key: ""
   # worker 未指定 key 时，对象键为 <key_prefix>/<task_id>/<文件名>
   key_prefix: "files"
+  # 桶的公开访问地址（必填）：自定义域名，或在 cloudflare 后台开启 r2.dev 后给的地址。
+  # 上传完成后 daemon 用「public_base_url + / + 对象键」拼出下载链接回报给 worker，
+  # 用户是直接从这个地址下载的，流量不经过 worker
+  public_base_url: "https://files.example.com"
   # 分片大小（字节），16 MiB
   part_size: 16777216
   # 单文件分片上传并发数

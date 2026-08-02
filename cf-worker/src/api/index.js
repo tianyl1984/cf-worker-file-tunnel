@@ -12,6 +12,24 @@ async function getDaemonList(silent = false) {
     return await _doFetch('/api/daemonList', null, { toast: false, loading: !silent });
 }
 
+// 提交搬运任务
+async function submitTask(payload) {
+    return await _doFetch('/api/taskSubmit', payload);
+}
+
+// 任务列表。silent 用于轮询刷新，不弹遮罩
+async function getTaskList(silent = false) {
+    return await _doFetch('/api/taskList', null, { toast: false, loading: !silent });
+}
+
+async function cancelTask(taskId) {
+    return await _doFetch('/api/taskCancel', { taskId });
+}
+
+async function deleteTask(taskId) {
+    return await _doFetch('/api/taskDelete', { taskId });
+}
+
 function logout() {
     window.location.href = `${BASE_URL}/logout`;
 }
@@ -62,6 +80,11 @@ function _checkResp(data) {
             alert('接口不存在');
             return;
         }
+        // 业务校验失败时 error 是一句人话，直接显示
+        if (typeof data.error === 'string') {
+            alert(data.error);
+            return;
+        }
         alert('未知错误:' + data.error);
     }
 }
@@ -69,5 +92,9 @@ function _checkResp(data) {
 export default {
     getUser,
     getDaemonList,
+    submitTask,
+    getTaskList,
+    cancelTask,
+    deleteTask,
     logout,
 }

@@ -22,6 +22,7 @@ r2:
   bucket: file-tunnel
   access_key_id: ak
   secret_access_key: sk
+  public_base_url: https://files.example.com/
 download:
   max_concurrency: 4
   timeout: 90m
@@ -58,6 +59,18 @@ download:
 	if cfg.R2.Endpoint != want {
 		t.Errorf("Endpoint = %q, 期望 %q", cfg.R2.Endpoint, want)
 	}
+	// 末尾斜杠要去掉，否则拼下载地址会出现双斜杠
+	if cfg.R2.PublicBaseURL != "https://files.example.com" {
+		t.Errorf("PublicBaseURL = %q, 期望去掉末尾斜杠", cfg.R2.PublicBaseURL)
+	}
+}
+
+func TestValidateRejectsBadPublicBaseURL(t *testing.T) {
+	cfg := Default()
+	cfg.R2.PublicBaseURL = "files.example.com"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "public_base_url") {
+		t.Errorf("缺少协议的地址应当校验失败: %v", err)
+	}
 }
 
 func TestValidateReportsMissingFields(t *testing.T) {
@@ -66,7 +79,7 @@ func TestValidateReportsMissingFields(t *testing.T) {
 	if err == nil {
 		t.Fatal("空配置应当校验失败")
 	}
-	for _, want := range []string{"worker.url", "worker.token", "r2.bucket"} {
+	for _, want := range []string{"worker.url", "worker.token", "r2.bucket", "r2.public_base_url"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("错误信息未提到 %s: %v", want, err)
 		}

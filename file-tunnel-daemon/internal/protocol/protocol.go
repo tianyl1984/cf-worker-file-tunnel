@@ -86,7 +86,10 @@ type Progress struct {
 type Result struct {
 	TaskID string `json:"task_id"`
 	OK     bool   `json:"ok"`
-	// Key 成功时为 R2 中的对象键，worker 据此生成下载地址。
+	// URL 成功时为可直接下载的公开地址，由 daemon 用 r2.public_base_url 拼出来。
+	// worker 只是把它存下来展示给用户，自己不访问对象存储。
+	URL string `json:"url,omitempty"`
+	// Key R2 中的对象键。worker 用不到，回报出来是为了排查问题和后续清理。
 	Key         string `json:"key,omitempty"`
 	Size        int64  `json:"size,omitempty"`
 	ContentType string `json:"content_type,omitempty"`
