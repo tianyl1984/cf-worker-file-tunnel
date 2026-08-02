@@ -4,7 +4,7 @@
  */
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "cf-worker-template",
+	"name": "cf-worker-file-tunnel",
 	"compatibility_date": "2025-06-17",
 	"main": "server/index.js",
 	"assets": {

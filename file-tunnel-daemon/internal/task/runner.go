@@ -1,0 +1,287 @@
+// Package task 把 worker 下发的指令编排成「下载 -> 上传 R2 -> 回报」的执行流程。
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/config"
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/downloader"
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/protocol"
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/uploader"
+)
+
+// Sender 是 runner 回报消息的出口，由 wsclient.Client 实现。
+type Sender interface {
+	SendPayload(msgType string, payload any) error
+}
+
+// Runner 实现 wsclient.Handler，负责任务的并发控制与生命周期管理。
+type Runner struct {
+	cfg  config.DownloadConfig
+	dl   *downloader.Downloader
+	up   *uploader.Uploader
+	send Sender
+	log  *slog.Logger
+
+	// sem 限制同时执行的任务数。
+	sem chan struct{}
+
+	mu sync.Mutex
+	// running 记录在途任务的取消函数，用于响应 cancel 指令并做重复投递去重。
+	running map[string]context.CancelFunc
+	// wg 跟踪所有在途任务，供优雅退出等待。
+	wg sync.WaitGroup
+}
+
+// NewRunner 创建 Runner。
+func NewRunner(cfg config.DownloadConfig, dl *downloader.Downloader, up *uploader.Uploader, send Sender, log *slog.Logger) *Runner {
+	return &Runner{
+		cfg:     cfg,
+		dl:      dl,
+		up:      up,
+		send:    send,
+		log:     log,
+		sem:     make(chan struct{}, cfg.MaxConcurrency),
+		running: make(map[string]context.CancelFunc),
+	}
+}
+
+// HandleMessage 分发 worker 下发的消息。
+func (r *Runner) HandleMessage(ctx context.Context, env *protocol.Envelope) error {
+	switch env.Type {
+	case protocol.TypeWelcome:
+		var w protocol.Welcome
+		if err := env.DecodePayload(&w); err != nil {
+			return fmt.Errorf("解析 welcome: %w", err)
+		}
+		r.log.Info("worker 已接受连接", "server_time", w.ServerTime)
+		return nil
+
+	case protocol.TypeTask:
+		var t protocol.Task
+		if err := env.DecodePayload(&t); err != nil {
+			return fmt.Errorf("解析 task: %w", err)
+		}
+		return r.accept(&t)
+
+	case protocol.TypeCancel:
+		var c protocol.Cancel
+		if err := env.DecodePayload(&c); err != nil {
+			return fmt.Errorf("解析 cancel: %w", err)
+		}
+		r.cancel(c.TaskID)
+		return nil
+
+	default:
+		return fmt.Errorf("未知消息类型: %s", env.Type)
+	}
+}
+
+// OnConnected 连接建立回调，目前只记日志。
+func (r *Runner) OnConnected(context.Context) {
+	r.log.Info("已就绪，等待任务下发")
+}
+
+// OnDisconnected 断线时不中断在途任务：回报消息会留在发送队列，重连后补发。
+func (r *Runner) OnDisconnected(err error) {
+	r.mu.Lock()
+	n := len(r.running)
+	r.mu.Unlock()
+	if n > 0 {
+		r.log.Warn("连接断开，在途任务继续执行", "count", n)
+	}
+}
+
+// accept 校验并启动一个任务。
+func (r *Runner) accept(t *protocol.Task) error {
+	if t.TaskID == "" {
+		return errors.New("task_id 为空")
+	}
+	if err := validateURL(t.URL); err != nil {
+		r.report(t.TaskID, nil, 0, err)
+		return nil
+	}
+
+	// 用任务自身的 ctx 而不是连接 ctx，断线不影响在途任务。
+	taskCtx, cancel := context.WithCancel(context.Background())
+
+	r.mu.Lock()
+	if _, exists := r.running[t.TaskID]; exists {
+		r.mu.Unlock()
+		cancel()
+		r.log.Info("任务已在执行，忽略重复下发", "task_id", t.TaskID)
+		return nil
+	}
+	r.running[t.TaskID] = cancel
+	r.mu.Unlock()
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer r.finish(t.TaskID)
+
+		// 超出并发上限时在此排队，而不是拒绝任务。
+		select {
+		case r.sem <- struct{}{}:
+			defer func() { <-r.sem }()
+		case <-taskCtx.Done():
+			r.report(t.TaskID, nil, 0, taskCtx.Err())
+			return
+		}
+		r.execute(taskCtx, t)
+	}()
+	return nil
+}
+
+// execute 执行「下载 -> 上传 -> 回报」的完整流程。
+func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
+	start := time.Now()
+	log := r.log.With("task_id", t.TaskID, "url", t.URL)
+	log.Info("任务开始")
+
+	dlResult, err := r.dl.Download(ctx, t, func(transferred, total int64) {
+		r.progress(t.TaskID, protocol.StageDownload, transferred, total)
+	})
+	if err != nil {
+		log.Error("下载失败", "err", err)
+		r.report(t.TaskID, nil, time.Since(start), err)
+		return
+	}
+	defer dlResult.Cleanup()
+	log.Info("下载完成", "size", dlResult.Size, "elapsed", time.Since(start))
+
+	key := t.Key
+	if key == "" {
+		key = r.up.BuildKey(t.TaskID, filenameOf(t))
+	}
+	contentType := t.ContentType
+	if contentType == "" {
+		contentType = dlResult.ContentType
+	}
+
+	r.progress(t.TaskID, protocol.StageUpload, 0, dlResult.Size)
+	if err := r.up.UploadFile(ctx, dlResult.Path, key, contentType); err != nil {
+		log.Error("上传失败", "key", key, "err", err)
+		r.report(t.TaskID, nil, time.Since(start), err)
+		return
+	}
+	r.progress(t.TaskID, protocol.StageUpload, dlResult.Size, dlResult.Size)
+
+	log.Info("任务完成", "key", key, "size", dlResult.Size, "elapsed", time.Since(start))
+	r.report(t.TaskID, &protocol.Result{
+		OK:          true,
+		Key:         key,
+		Size:        dlResult.Size,
+		ContentType: contentType,
+	}, time.Since(start), nil)
+}
+
+// cancel 取消一个在途任务。任务不存在时忽略。
+func (r *Runner) cancel(taskID string) {
+	r.mu.Lock()
+	cancel, ok := r.running[taskID]
+	r.mu.Unlock()
+	if !ok {
+		r.log.Info("收到 cancel，但任务不在执行中", "task_id", taskID)
+		return
+	}
+	r.log.Info("取消任务", "task_id", taskID)
+	cancel()
+}
+
+// finish 从在途表中移除任务。
+func (r *Runner) finish(taskID string) {
+	r.mu.Lock()
+	if cancel, ok := r.running[taskID]; ok {
+		cancel()
+		delete(r.running, taskID)
+	}
+	r.mu.Unlock()
+}
+
+// Shutdown 取消所有在途任务并等待它们退出，或直到 ctx 超时。
+func (r *Runner) Shutdown(ctx context.Context) error {
+	r.mu.Lock()
+	for _, cancel := range r.running {
+		cancel()
+	}
+	r.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runner) progress(taskID, stage string, transferred, total int64) {
+	if err := r.send.SendPayload(protocol.TypeProgress, protocol.Progress{
+		TaskID:      taskID,
+		Stage:       stage,
+		Transferred: transferred,
+		Total:       total,
+	}); err != nil {
+		// 进度丢了不影响正确性，只记 debug。
+		r.log.Debug("上报进度失败", "task_id", taskID, "err", err)
+	}
+}
+
+// report 上报任务终态。result 为 nil 表示失败，用 err 填充错误信息。
+func (r *Runner) report(taskID string, result *protocol.Result, elapsed time.Duration, err error) {
+	if result == nil {
+		result = &protocol.Result{OK: false, Error: err.Error()}
+	}
+	result.TaskID = taskID
+	result.ElapsedMS = elapsed.Milliseconds()
+	if sendErr := r.send.SendPayload(protocol.TypeResult, result); sendErr != nil {
+		r.log.Error("上报任务结果失败", "task_id", taskID, "err", sendErr)
+	}
+}
+
+// validateURL 只放行 http/https，挡掉 file:// 之类的本地协议。
+func validateURL(raw string) error {
+	if raw == "" {
+		return errors.New("url 为空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("url 非法: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("不支持的协议: %s", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("url 缺少主机名")
+	}
+	return nil
+}
+
+// filenameOf 取任务指定的文件名，没有则从 URL 路径推断。
+func filenameOf(t *protocol.Task) string {
+	if t.Filename != "" {
+		return t.Filename
+	}
+	if u, err := url.Parse(t.URL); err == nil {
+		if name := path.Base(u.Path); name != "" && name != "." && name != "/" {
+			if unescaped, err := url.PathUnescape(name); err == nil {
+				name = unescaped
+			}
+			return strings.TrimSpace(name)
+		}
+	}
+	return "file"
+}

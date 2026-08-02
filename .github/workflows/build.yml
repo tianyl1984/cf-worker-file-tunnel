@@ -4,10 +4,20 @@ on:
   push:
     branches:
       - master
+    # 前端/worker 之外的改动（如 file-tunnel-daemon）不触发部署
+    paths:
+      - 'cf-worker/**'
+      - '.github/workflows/build.yml'
+  # 允许在 Actions 页面手动触发重新部署
+  workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: cf-worker
 
     steps:
       - name: Checkout code
@@ -17,10 +27,13 @@ jobs:
         with:
           bun-version: latest
       - name: Install dependencies
-        run: bun install
+        # 严格按 bun.lock 安装，锁定依赖版本；lockfile 与 package.json 不一致时直接失败
+        run: bun install --frozen-lockfile
       - name: build
         run: bun run build
       - name: Deploy to Cloudflare Workers
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # action 不走 defaults.run，需要单独指定工作目录
+          workingDirectory: cf-worker

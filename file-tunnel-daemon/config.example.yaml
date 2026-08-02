@@ -1,0 +1,46 @@
+# file-tunnel-daemon 配置样例
+#
+# 用法：cp config.example.yaml config.yaml && ./bin/daemon -config config.yaml
+# 密钥（worker.token、r2.access_key_id、r2.secret_access_key）建议留空，
+# 改用环境变量注入，避免明文落盘：
+#   FTD_WORKER_TOKEN / FTD_R2_ACCESS_KEY_ID / FTD_R2_SECRET_ACCESS_KEY
+
+# 本实例标识，留空取主机名
+daemon_id: ""
+# debug | info | warn | error
+log_level: info
+
+worker:
+  # worker 的 WebSocket 地址，token 由程序自动追加为查询参数
+  url: "wss://cf-worker-file-tunnel.example.workers.dev/api/daemon/ws"
+  # 对应 worker KV authdata 中 api-token 的其中一个值
+  token: ""
+  handshake_timeout: 10s
+  ping_interval: 30s
+  reconnect_min_delay: 1s
+  reconnect_max_delay: 60s
+
+r2:
+  # cloudflare 账号 ID，用于推导 endpoint；也可直接填 endpoint
+  account_id: ""
+  endpoint: ""
+  bucket: "file-tunnel"
+  access_key_id: ""
+  secret_access_key: ""
+  # worker 未指定 key 时，对象键为 <key_prefix>/<task_id>/<文件名>
+  key_prefix: "files"
+  # 分片大小（字节），16 MiB
+  part_size: 16777216
+  # 单文件分片上传并发数
+  concurrency: 4
+
+download:
+  # 下载落盘目录，留空用系统临时目录。注意预留磁盘空间
+  temp_dir: ""
+  # 同时执行的任务数上限
+  max_concurrency: 2
+  # 单文件大小上限（字节），0 表示不限制
+  max_bytes: 0
+  timeout: 2h
+  progress_interval: 3s
+  user_agent: "file-tunnel-daemon"

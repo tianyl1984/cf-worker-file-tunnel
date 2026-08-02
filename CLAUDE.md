@@ -1,0 +1,126 @@
+# CLAUDE.md
+
+本文件为在此仓库工作的 Claude Code 提供指引。
+
+## 项目是什么
+
+一条「文件搬运通道」：用户在网页上提交一个源文件地址，部署在外网服务器上的守护进程把文件下载下来，
+上传到 cloudflare R2，最终给用户一个可直接下载的地址。
+
+解决的问题是：源站在国内不可达 / 限速 / 需要特殊网络环境，而 R2 的下载地址是全球可达的。
+
+## 两个部署单元
+
+仓库是 monorepo，两部分独立部署、独立技术栈：
+
+| 目录 | 是什么 | 部署到 |
+| --- | --- | --- |
+| `cf-worker/` | Vue 3 前端 + cloudflare worker 后端，同一个 worker 里同时托管静态资源和 API | Cloudflare Workers |
+| `file-tunnel-daemon/` | Go 守护进程，负责实际的下载与 R2 上传 | 自有外网服务器 |
+
+### 数据流
+
+```
+浏览器 ──提交下载任务──> cf-worker (Worker)
+                            │
+                            │ WebSocket 长连接（Durable Object 持有），实时下发指令
+                            ▼
+                      file-tunnel-daemon（外网服务器）
+                            │ 1. 从源站下载到本地临时文件
+                            │ 2. 通过 S3 兼容接口直传 R2（不经过 worker）
+                            │ 3. 把对象键 + 大小回报给 worker
+                            ▼
+                      cf-worker 生成下载地址 ──> 浏览器
+```
+
+两个关键设计决定：
+
+- **指令下发走 WebSocket 长连接**，daemon 主动连接 worker。服务器不需要暴露入站端口，
+  worker 侧由 Durable Object 持有连接实现实时推送。
+- **文件直传 R2，不经过 worker**。worker 有请求体大小和 CPU 时间限制，大文件走不通；
+  daemon 用 S3 协议 + 分片上传，只把结果回报给 worker。
+
+## 当前进度
+
+- `cf-worker/`：脚手架已就绪（鉴权、路由分发、KV 读写），`server/service.js` 还是空的，业务接口未实现。
+  `server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
+- `file-tunnel-daemon/`：Go 项目骨架已完成并可编译运行（连接、下载、上传、任务编排、配置、测试）。
+- **尚未实现**：worker 侧的 Durable Object、`/api/daemon/ws` 接入点、任务提交与查询接口、
+  R2 binding 与下载地址生成、前端提交页面。
+
+## cf-worker
+
+### 命令
+
+```sh
+cd cf-worker
+bun install
+bun run dev      # 本地开发，VITE_DEV_MODE=true 时鉴权直接放行
+bun run preview  # 构建后用 wrangler 本地跑 worker
+bun run deploy   # 构建并发布
+```
+
+### 结构与约定
+
+- `server/index.js` 是 worker 入口。所有请求先过 `auth.checkAuth`，再按路径分发：
+  `/api/xxx` 会去 `server/service.js` 里找名为 `xxx` 的导出函数并调用 `service[method](body, env, ctx)`。
+  **新增接口 = 在 `service.js` 里加一个同名导出函数**，不需要改路由。
+- 前端一律用 POST + JSON 调 `/api/*`（见 `src/api/index.js`），响应统一是 JSON。
+  错误通过响应体里的 `error` 字段表达（302 跳转登录、404 接口不存在），不用 HTTP 状态码。
+- 鉴权两条路（`server/auth.js`）：
+  - 浏览器：cookie 里的 `uid` -> KV `authdata` 的 `login-user-<uid>`；没有则返回 `{error:302, location}` 让前端跳外部登录服务。
+  - 程序调用（含 daemon）：URL 查询参数 `?token=xxx`，与 KV `authdata` 的 `api-token`（逗号分隔）比对。
+- KV 绑定两个：`authdata`（登录态、token、auth_server 地址）、`data`（业务数据）。
+  读写业务数据用 `util.getEnvData` / `util.saveEnvData`，它们自动做 JSON 序列化。
+- `wrangler.jsonc` 的 `assets.run_worker_first` 列出了必须先进 worker 的路径。
+  **新增非 `/api` 前缀的服务端路径时要同步加进这个数组**，否则会被静态资源处理掉。
+
+## file-tunnel-daemon
+
+### 命令
+
+```sh
+cd file-tunnel-daemon
+make all          # fmt + vet + test + build
+make build-linux  # 交叉编译 linux/amd64 用于部署
+./bin/daemon -config config.yaml
+```
+
+### 结构
+
+```
+cmd/daemon/           入口：加载配置、组装依赖、信号处理与优雅退出
+internal/config/      配置结构、YAML + FTD_ 环境变量加载、校验
+internal/protocol/    WebSocket 消息定义 —— worker 与 daemon 的共同契约
+internal/wsclient/    长连接客户端：指数退避重连、心跳、收发串行化
+internal/downloader/  下载到本地临时文件，带进度回调与大小上限
+internal/uploader/    S3 兼容接口直传 R2，大文件分片
+internal/task/        任务编排：并发控制、取消、下载 -> 上传 -> 回报
+```
+
+### 约定
+
+- **`internal/protocol` 是跨语言契约**。改动这里的消息结构必须同步改 worker 侧的收发逻辑，
+  两边都改完再提交。
+- 日志用标准库 `log/slog`，不引第三方日志库。
+- 配置里的时长字段用 `config.Duration`（不是 `time.Duration`），因为 yaml.v3 不认识 `"30s"` 这种写法；
+  取值时调 `.Std()`。
+- 密钥（worker token、R2 access key）只从 `FTD_` 环境变量读，不写进配置文件。
+  日志里打 URL 前要过 `redactURL` 抹掉 token。
+- 任务用的是自己的 `context.Background()` 派生 ctx，**不挂在连接 ctx 上**：
+  断线时在途任务继续跑，回报消息留在发送队列里，重连后补发。
+- 注释和错误信息用中文，与 `cf-worker` 侧保持一致。
+
+### 已知的技术债
+
+- `internal/uploader` 用的 `feature/s3/manager` 已被 AWS 标记 deprecated，
+  官方替代 `feature/s3/transfermanager` 目前还是 v0.x，暂不迁移。IDE 里的 deprecated 提示可忽略。
+
+## 需要注意的坑
+
+- **CI 只部署 worker**。`.github/workflows/build.yml` 用 `paths` 过滤，只有 `cf-worker/**` 变动才触发部署；
+  `file-tunnel-daemon` 目前没有 CI。注意 `defaults.run.working-directory` 对 `uses:` 的 action 不生效，
+  wrangler-action 必须单独写 `workingDirectory`。
+- **CI 用 `bun install --frozen-lockfile`**，所以 `cf-worker/bun.lock` 必须跟 `package.json` 保持同步。
+  改完依赖记得把更新后的 lockfile 一起提交，否则 CI 会直接失败。
+- 提交前请确保 `cd file-tunnel-daemon && make all` 通过。
