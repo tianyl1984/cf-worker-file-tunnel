@@ -1,6 +1,9 @@
 import auth from './auth.js';
 import util from './util.js';
 import service from './service.js';
+import { handleWs } from './daemonHub.js';
+
+export { DaemonHub } from './daemonHub.js';
 
 export default {
     async fetch(request, env, ctx) {
@@ -27,6 +30,10 @@ async function _handle(req, env, ctx) {
             avatar: user.avatar_url,
             bio: user.bio
         });
+    }
+    // daemon 长连接接入点，走 WebSocket 升级而不是 JSON 接口
+    if (url.pathname === '/api/daemon/ws') {
+        return handleWs(req, env);
     }
     const method = url.pathname.substring(5);
     if (!service[method]) {

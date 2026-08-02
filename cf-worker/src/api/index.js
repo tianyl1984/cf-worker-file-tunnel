@@ -7,16 +7,23 @@ async function getUser() {
     return await _doFetch('/api/user');
 }
 
+// 当前在线的 daemon 列表。silent 用于轮询刷新，不弹遮罩
+async function getDaemonList(silent = false) {
+    return await _doFetch('/api/daemonList', null, { toast: false, loading: !silent });
+}
+
 function logout() {
     window.location.href = `${BASE_URL}/logout`;
 }
 
-async function _doFetch(url, body, isShowToast = true) {
+async function _doFetch(url, body, { toast = true, loading = true } = {}) {
     const { showLoading, hideLoading } = useLoading()
     const { showToast } = useSuccessToast()
 
     try {
-        showLoading('请求中...')
+        if (loading) {
+            showLoading('请求中...')
+        }
         if (!body) {
             body = {}
         }
@@ -33,13 +40,15 @@ async function _doFetch(url, body, isShowToast = true) {
         const data = await resp.json();
         _checkResp(data);
 
-        if (!data.error && isShowToast) {
+        if (!data.error && toast) {
             showToast('操作成功');
         }
 
         return data;
     } finally {
-        hideLoading()
+        if (loading) {
+            hideLoading()
+        }
     }
 }
 
@@ -59,5 +68,6 @@ function _checkResp(data) {
 
 export default {
     getUser,
+    getDaemonList,
     logout,
 }

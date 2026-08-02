@@ -38,6 +38,26 @@
 			"binding": "data",
 			"id": "5df89613327341ad8e40cb5ad76bdaf6"
 		}
+	],
+	/**
+	 * Durable Objects
+	 * DaemonHub 持有所有 daemon 的 WebSocket 长连接（全局单实例）。
+	 */
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "FILE_TUNNEL_DAEMON_HUB",
+				"class_name": "DaemonHub"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"DaemonHub"
+			]
+		}
 	]
 	/**
 	 * Environment Variables

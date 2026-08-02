@@ -42,10 +42,11 @@
 
 ## 当前进度
 
-- `cf-worker/`：脚手架已就绪（鉴权、路由分发、KV 读写），`server/service.js` 还是空的，业务接口未实现。
-  `server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
+- `cf-worker/`：脚手架已就绪（鉴权、路由分发、KV 读写）。
+  daemon 长连接已打通：`DaemonHub`（Durable Object）+ `/api/daemon/ws` 接入点 + `daemonList` 接口，
+  首页展示在线 daemon 列表。`server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
 - `file-tunnel-daemon/`：Go 项目骨架已完成并可编译运行（连接、下载、上传、任务编排、配置、测试）。
-- **尚未实现**：worker 侧的 Durable Object、`/api/daemon/ws` 接入点、任务提交与查询接口、
+- **尚未实现**：任务提交与查询接口（`task` / `cancel` 的下发、`progress` / `result` 的落库）、
   R2 binding 与下载地址生成、前端提交页面。
 
 ## cf-worker
@@ -72,6 +73,16 @@ bun run deploy   # 构建并发布
   - 程序调用（含 daemon）：URL 查询参数 `?token=xxx`，与 KV `authdata` 的 `api-token`（逗号分隔）比对。
 - KV 绑定两个：`authdata`（登录态、token、auth_server 地址）、`data`（业务数据）。
   读写业务数据用 `util.getEnvData` / `util.saveEnvData`，它们自动做 JSON 序列化。
+- daemon 长连接在 `server/daemonHub.js`：`DaemonHub` 这个 Durable Object 全局只有一个实例
+  （`idFromName('hub')`），所有 daemon 都连它，**在线列表就是它当前持有的连接集合**，不另外存 KV。
+  - `/api/daemon/ws` 是唯一不走 `service.js` 分发的 `/api` 路径（WebSocket 升级不是 JSON 接口），
+    在 `index.js` 里显式转发给 hub。
+  - 用的是 hibernation API（`ctx.acceptWebSocket`），空闲连接不产生 DO 计费时长；
+    协议层 ping/pong 由 runtime 自动处理，不会唤醒 DO。**因此别在 DO 里存实例字段**，
+    换出后就没了，每条连接的状态一律挂在 `serializeAttachment` 上。
+  - `hello` 里的 `daemon_id` 是身份主键：同名 daemon 重连时会踢掉旧连接（close code 4000），
+    避免断线残留导致在线列表出现重复。没握手的连接不计入在线。
+  - 改 DO 类名或新增 DO 时，`wrangler.jsonc` 的 `migrations` 要追加一条新 tag。
 - `wrangler.jsonc` 的 `assets.run_worker_first` 列出了必须先进 worker 的路径。
   **新增非 `/api` 前缀的服务端路径时要同步加进这个数组**，否则会被静态资源处理掉。
 
