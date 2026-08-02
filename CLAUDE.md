@@ -4,10 +4,17 @@
 
 ## 项目是什么
 
-一条「文件搬运通道」：用户在网页上提交一个源文件地址，部署在外网服务器上的守护进程把文件下载下来，
+一条「文件搬运通道」：用户在网页上提交一个搬运任务，部署在外网服务器上的守护进程把内容取到本地，
 上传到 cloudflare R2，最终给用户一个可直接下载的地址。
 
 解决的问题是：源站在国内不可达 / 限速 / 需要特殊网络环境，而 R2 的下载地址是全球可达的。
+
+任务分两类（`type` 字段），区别只在「怎么把内容弄到本地」，上传与回报是共用的：
+
+| type | daemon 做什么 | 产物 |
+| --- | --- | --- |
+| `url` | 从 http/https 地址下载 | 源文件 |
+| `docker` | `docker pull` 拉镜像，再 `docker save` 导出 | `<镜像>_<标签>.tar` |
 
 ## 两个部署单元
 
@@ -48,12 +55,14 @@
 
 ## 当前进度
 
-主链路已经跑通：首页提交源地址 -> worker 下发给 daemon -> daemon 下载并直传 R2 ->
+主链路已经跑通：首页提交任务 -> worker 下发给 daemon -> daemon 取到本地并直传 R2 ->
 进度实时回报 -> 完成后前端出现下载按钮，点击直接从 R2 公开域名下载。
+两类任务（`url` / `docker`）都已打通。
 
-- `cf-worker/`：鉴权、路由分发、KV 读写、daemon 长连接（`DaemonHub`）、任务提交/列表/取消/删除。
-  `server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
-- `file-tunnel-daemon/`：连接、下载、上传（含分片上传进度、下载地址生成）、任务编排、配置、测试都已完成。
+- `cf-worker/`：鉴权、路由分发、KV 读写、daemon 长连接（`DaemonHub`）、任务提交/列表/取消/删除、
+  按 daemon 能力分派任务。`server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
+- `file-tunnel-daemon/`：连接、下载、docker 拉取导出、上传（含分片上传进度、下载地址生成）、
+  任务编排、配置、测试都已完成。
 - 可以再做的：任务记录的定期清理（现在只能手动删）、下载失败的自动重试、R2 对象的过期策略。
 
 ## cf-worker
@@ -89,11 +98,17 @@ bun run deploy   # 构建并发布
     换出后就没了，每条连接的状态一律挂在 `serializeAttachment` 上。
   - `hello` 里的 `daemon_id` 是身份主键：同名 daemon 重连时会踢掉旧连接（close code 4000），
     避免断线残留导致在线列表出现重复。没握手的连接不计入在线。
+  - `hello` 里的 `capabilities` 是 daemon 能接的任务类型（取值与任务 `type` 同名）。
+    派活（`_pickDaemon`）和补发排队任务都按它过滤，指定了干不了这活的 daemon 会直接报错。
+    老版本 daemon 不上报这个字段，按「只支持 url」处理，所以**新增任务类型时必须同时加能力标识**，
+    否则会被派到接不住的实例上。
   - 改 DO 类名或新增 DO 时，`wrangler.jsonc` 的 `migrations` 要追加一条新 tag。
 - **任务状态存在 DO 自带的 SQLite 里，不是 KV**（`tasks` 表，建表语句在 DaemonHub 构造函数里，
   必须保持幂等，因为换入时会重新执行）。原因：进度上报很频繁，KV 单键 1 次/秒的写限制扛不住；
   而且任务下发与回报本来就都经过这个 DO，状态放在这里天然串行，不会有并发写冲突。
-  改表结构时注意线上已有数据，加列要用 `ALTER TABLE ... ADD COLUMN`，不能直接改建表语句。
+  改表结构时注意线上已有数据：建表语句和 `_addMissingColumns` 的列定义**两边都要加**，
+  前者管新建的实例，后者靠 `ALTER TABLE ... ADD COLUMN` 补线上已有的表。
+  新加的列必须带 `DEFAULT`，否则老数据补不出值。
 - 任务状态机：`queued`（没有可用 daemon，排队）-> `dispatched` -> `running` -> `success` / `failed`，
   非终态可转 `canceled`。已取消的任务不会被后到的 `progress` / 失败 `result` 拉回运行态。
   daemon 上线（`hello`）时会把 `queued` 的任务补发给它。
@@ -111,19 +126,23 @@ bun run deploy   # 构建并发布
 cd file-tunnel-daemon
 make all          # fmt + vet + test + build
 make build-linux  # 交叉编译 linux/amd64 用于部署
-./bin/daemon -config config.yaml
+./bin/file_tunnel_daemon -config config.yaml
+
+sudo ./install.sh # 部署机上：编译 + 装成 systemd 服务（详见 README）
 ```
 
 ### 结构
 
 ```
+install.sh            部署机上的一键安装：编译 -> systemd 服务 -> 开机自启
 cmd/daemon/           入口：加载配置、组装依赖、信号处理与优雅退出
 internal/config/      配置结构、YAML + FTD_ 环境变量加载、校验
 internal/protocol/    WebSocket 消息定义 —— worker 与 daemon 的共同契约
 internal/wsclient/    长连接客户端：指数退避重连、心跳、收发串行化
 internal/downloader/  下载到本地临时文件，带进度回调与大小上限
+internal/docker/      调 docker CLI 拉镜像并导出 tar，解析 pull 输出换算进度
 internal/uploader/    S3 兼容接口直传 R2，大文件分片
-internal/task/        任务编排：并发控制、取消、下载 -> 上传 -> 回报
+internal/task/        任务编排：并发控制、取消、取到本地 -> 上传 -> 回报
 ```
 
 ### 约定
@@ -144,7 +163,24 @@ internal/task/        任务编排：并发控制、取消、下载 -> 上传 ->
   runner 侧用 `throttler` 串行化并按 `download.progress_interval` 节流。
 - 任务用的是自己的 `context.Background()` 派生 ctx，**不挂在连接 ctx 上**：
   断线时在途任务继续跑，回报消息留在发送队列里，重连后补发。
+- `runner.fetch` 是两类任务的分叉点，往下（上传、回报、取消、并发控制）全部共用。
+  **加新任务类型就是在这里加一个分支**，再补上 `validate` / `filenameOf` / 能力上报。
+- docker 走 CLI 而不是 Engine API：部署机上本来就有 docker，CLI 天然复用宿主机的登录凭据
+  与代理设置。`Probe` 在启动时探测一次，用不了就不上报 docker 能力（而不是启动失败）。
+- **docker pull 的进度只能报层数**。`internal/docker/progress.go` 解析非 TTY 下的逐行输出，
+  但各版本给的信息不一样：老版本（classic image store）打带字节数的
+  `<层>: Downloading [==>] 5MB/20MB`，docker 29 起默认的 containerd image store
+  只打状态转换行、没有任何字节数（实测 29.4）。所以字节数是「有就用、没有就报 0」，
+  层数才是两边都有的——层数走 `Progress.Detail`（「已拉取 3/7 层」），前端在 `total` 为 0 时显示它。
+  改这里的正则务必拿真实输出验证，别只信老文档。
+- `docker save` 阶段有真实的字节进度，分母取 `docker image inspect` 的镜像体积（各层解压后之和，
+  与 tar 体积很接近但不完全相等），所以回调里用 `max(total, written)` 兜住超出的部分。
 - 注释和错误信息用中文，与 `cf-worker` 侧保持一致。
+- 二进制名统一是 `file_tunnel_daemon`（Makefile 的 `BIN_NAME`、`install.sh`、systemd unit 三处一致）。
+- `install.sh` 生成的 unit 文件是**每次安装都重写**的，改部署行为要改脚本里的 `install_unit`，
+  改服务器上那份会被下次安装覆盖。配置与密钥文件则相反：只在不存在时生成，绝不覆盖。
+- 装完的临时目录指向 `/var/lib/file_tunnel_daemon/tmp` 而不是 `/tmp`：
+  不少发行版的 `/tmp` 是 tmpfs（占内存），搬大文件会把机器撑爆。
 
 ### 已知的技术债
 

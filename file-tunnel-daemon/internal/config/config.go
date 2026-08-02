@@ -26,6 +26,7 @@ type Config struct {
 	Worker   WorkerConfig   `yaml:"worker"`
 	R2       R2Config       `yaml:"r2"`
 	Download DownloadConfig `yaml:"download"`
+	Docker   DockerConfig   `yaml:"docker"`
 }
 
 // WorkerConfig 与 cloudflare worker 建立 WebSocket 长连接的参数。
@@ -81,6 +82,25 @@ type DownloadConfig struct {
 	UserAgent string `yaml:"user_agent"`
 }
 
+// DockerConfig 「拉取 docker 镜像并导出成 tar」这类任务的行为。
+// 关闭时 daemon 不会向 worker 上报 docker 能力，也就不会收到这类任务。
+type DockerConfig struct {
+	// Enabled 是否启用 docker 镜像任务。宿主机没装 docker 就关掉。
+	Enabled bool `yaml:"enabled"`
+	// Binary docker 可执行文件，可以写绝对路径。
+	Binary string `yaml:"binary"`
+	// PullTimeout 单次 docker pull 的超时。
+	PullTimeout Duration `yaml:"pull_timeout"`
+	// SaveTimeout 单次 docker save 的超时。
+	SaveTimeout Duration `yaml:"save_timeout"`
+	// Platform 默认的 --platform，例如 linux/amd64。为空则跟随宿主机架构。
+	// 任务自带 platform 时以任务的为准。
+	Platform string `yaml:"platform"`
+	// RemoveAfterSave 导出完成后删掉本地镜像，避免磁盘被拉过的镜像堆满。
+	// 如果宿主机上还跑着用到这些镜像的容器，就别开。
+	RemoveAfterSave bool `yaml:"remove_after_save"`
+}
+
 // Default 返回一份带默认值的配置。
 func Default() *Config {
 	return &Config{
@@ -101,6 +121,13 @@ func Default() *Config {
 			Timeout:          Duration(2 * time.Hour),
 			ProgressInterval: Duration(3 * time.Second),
 			UserAgent:        "file-tunnel-daemon",
+		},
+		Docker: DockerConfig{
+			// 默认开启：启动时会探测 docker 是否可用，用不了会自动降级并只上报 url 能力。
+			Enabled:     true,
+			Binary:      "docker",
+			PullTimeout: Duration(time.Hour),
+			SaveTimeout: Duration(time.Hour),
 		},
 	}
 }
@@ -155,6 +182,11 @@ func applyEnv(cfg *Config) {
 	setStr(&cfg.Download.TempDir, "FTD_TEMP_DIR")
 	setInt(&cfg.Download.MaxConcurrency, "FTD_MAX_CONCURRENCY")
 	setInt64(&cfg.Download.MaxBytes, "FTD_MAX_BYTES")
+
+	setBool(&cfg.Docker.Enabled, "FTD_DOCKER_ENABLED")
+	setStr(&cfg.Docker.Binary, "FTD_DOCKER_BINARY")
+	setStr(&cfg.Docker.Platform, "FTD_DOCKER_PLATFORM")
+	setBool(&cfg.Docker.RemoveAfterSave, "FTD_DOCKER_REMOVE_AFTER_SAVE")
 }
 
 func setStr(dst *string, env string) {
@@ -167,6 +199,14 @@ func setInt(dst *int, env string) {
 	if v, ok := os.LookupEnv(env); ok && v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			*dst = n
+		}
+	}
+}
+
+func setBool(dst *bool, env string) {
+	if v, ok := os.LookupEnv(env); ok && v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			*dst = b
 		}
 	}
 }
@@ -205,6 +245,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Download.MaxConcurrency <= 0 {
 		errs = append(errs, errors.New("download.max_concurrency 必须大于 0"))
+	}
+	if c.Docker.Enabled && strings.TrimSpace(c.Docker.Binary) == "" {
+		errs = append(errs, errors.New("docker.binary 未配置（或把 docker.enabled 设为 false）"))
 	}
 	return errors.Join(errs...)
 }

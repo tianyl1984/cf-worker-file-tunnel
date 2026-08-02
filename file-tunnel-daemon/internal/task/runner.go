@@ -1,4 +1,7 @@
-// Package task 把 worker 下发的指令编排成「下载 -> 上传 R2 -> 回报」的执行流程。
+// Package task 把 worker 下发的指令编排成「取到本地 -> 上传 R2 -> 回报」的执行流程。
+//
+// 「取到本地」这一步按任务类型分流：url 任务走 downloader 下载，
+// docker 任务走 docker pull + docker save 导出 tar。之后的上传与回报两者共用。
 package task
 
 import (
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/config"
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/docker"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/downloader"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/protocol"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/uploader"
@@ -25,8 +29,10 @@ type Sender interface {
 
 // Runner 实现 wsclient.Handler，负责任务的并发控制与生命周期管理。
 type Runner struct {
-	cfg  config.DownloadConfig
-	dl   *downloader.Downloader
+	cfg config.DownloadConfig
+	dl  *downloader.Downloader
+	// dk 为 nil 表示本实例不接 docker 镜像任务（没装 docker 或配置里关掉了）。
+	dk   *docker.Puller
 	up   *uploader.Uploader
 	send Sender
 	log  *slog.Logger
@@ -41,11 +47,12 @@ type Runner struct {
 	wg sync.WaitGroup
 }
 
-// NewRunner 创建 Runner。
-func NewRunner(cfg config.DownloadConfig, dl *downloader.Downloader, up *uploader.Uploader, send Sender, log *slog.Logger) *Runner {
+// NewRunner 创建 Runner。dk 可以为 nil，此时收到 docker 任务会直接回报失败。
+func NewRunner(cfg config.DownloadConfig, dl *downloader.Downloader, dk *docker.Puller, up *uploader.Uploader, send Sender, log *slog.Logger) *Runner {
 	return &Runner{
 		cfg:     cfg,
 		dl:      dl,
+		dk:      dk,
 		up:      up,
 		send:    send,
 		log:     log,
@@ -105,7 +112,7 @@ func (r *Runner) accept(t *protocol.Task) error {
 	if t.TaskID == "" {
 		return errors.New("task_id 为空")
 	}
-	if err := validateURL(t.URL); err != nil {
+	if err := r.validate(t); err != nil {
 		r.report(t.TaskID, nil, 0, err)
 		return nil
 	}
@@ -141,22 +148,71 @@ func (r *Runner) accept(t *protocol.Task) error {
 	return nil
 }
 
-// execute 执行「下载 -> 上传 -> 回报」的完整流程。
-func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
-	start := time.Now()
-	log := r.log.With("task_id", t.TaskID, "url", t.URL)
-	log.Info("任务开始")
+// validate 按任务类型做下发前的参数校验。
+func (r *Runner) validate(t *protocol.Task) error {
+	switch t.Kind() {
+	case protocol.TypeTaskURL:
+		return validateURL(t.URL)
+	case protocol.TypeTaskDocker:
+		if r.dk == nil {
+			return errors.New("本 daemon 未启用 docker 镜像任务")
+		}
+		return docker.ValidateImage(strings.TrimSpace(t.Image))
+	default:
+		return fmt.Errorf("不支持的任务类型: %s", t.Type)
+	}
+}
 
-	dlResult, err := r.dl.Download(ctx, t, func(transferred, total int64) {
-		r.progress(t.TaskID, protocol.StageDownload, transferred, total)
+// source 是「把内容弄到本地」这一步的产物，url 与 docker 两条来源在这里汇合。
+type source struct {
+	path        string
+	size        int64
+	contentType string
+	cleanup     func()
+}
+
+// fetch 按任务类型把内容取到本地临时文件。
+func (r *Runner) fetch(ctx context.Context, t *protocol.Task) (*source, error) {
+	if t.Kind() == protocol.TypeTaskDocker {
+		res, err := r.dk.Fetch(ctx, docker.FetchInput{
+			Image:            strings.TrimSpace(t.Image),
+			Platform:         t.Platform,
+			TempDir:          r.cfg.TempDir,
+			MaxBytes:         maxBytesOf(t, r.cfg.MaxBytes),
+			ProgressInterval: r.cfg.ProgressInterval.Std(),
+			OnProgress: func(stage string, transferred, total int64, detail string) {
+				r.progress(t.TaskID, stage, transferred, total, detail)
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &source{path: res.Path, size: res.Size, contentType: res.ContentType, cleanup: res.Cleanup}, nil
+	}
+
+	res, err := r.dl.Download(ctx, t, func(transferred, total int64) {
+		r.progress(t.TaskID, protocol.StageDownload, transferred, total, "")
 	})
 	if err != nil {
-		log.Error("下载失败", "err", err)
+		return nil, err
+	}
+	return &source{path: res.Path, size: res.Size, contentType: res.ContentType, cleanup: res.Cleanup}, nil
+}
+
+// execute 执行「取到本地 -> 上传 -> 回报」的完整流程。
+func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
+	start := time.Now()
+	log := r.log.With("task_id", t.TaskID, "type", t.Kind(), "source", sourceOf(t))
+	log.Info("任务开始")
+
+	src, err := r.fetch(ctx, t)
+	if err != nil {
+		log.Error("取源文件失败", "err", err)
 		r.report(t.TaskID, nil, time.Since(start), err)
 		return
 	}
-	defer dlResult.Cleanup()
-	log.Info("下载完成", "size", dlResult.Size, "elapsed", time.Since(start))
+	defer src.cleanup()
+	log.Info("源文件已就绪", "size", src.size, "elapsed", time.Since(start))
 
 	key := t.Key
 	if key == "" {
@@ -164,20 +220,20 @@ func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
 	}
 	contentType := t.ContentType
 	if contentType == "" {
-		contentType = dlResult.ContentType
+		contentType = src.contentType
 	}
 
-	r.progress(t.TaskID, protocol.StageUpload, 0, dlResult.Size)
+	r.progress(t.TaskID, protocol.StageUpload, 0, src.size, "")
 	// 分片是并发上传的，回调来自多个 goroutine，用 throttler 串行化并按间隔节流。
 	uploadProgress := newThrottler(r.cfg.ProgressInterval.Std())
 	err = r.up.Upload(ctx, uploader.UploadInput{
-		LocalPath:   dlResult.Path,
+		LocalPath:   src.path,
 		Key:         key,
 		ContentType: contentType,
 		Filename:    filenameOf(t),
 		OnProgress: func(transferred, total int64) {
 			if uploadProgress.allow() {
-				r.progress(t.TaskID, protocol.StageUpload, transferred, total)
+				r.progress(t.TaskID, protocol.StageUpload, transferred, total, "")
 			}
 		},
 	})
@@ -186,16 +242,16 @@ func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
 		r.report(t.TaskID, nil, time.Since(start), err)
 		return
 	}
-	r.progress(t.TaskID, protocol.StageUpload, dlResult.Size, dlResult.Size)
+	r.progress(t.TaskID, protocol.StageUpload, src.size, src.size, "")
 
 	// 下载地址由 daemon 拼出来回报，worker 不需要知道桶的存在。
 	downloadURL := r.up.PublicURL(key)
-	log.Info("任务完成", "key", key, "size", dlResult.Size, "url", downloadURL, "elapsed", time.Since(start))
+	log.Info("任务完成", "key", key, "size", src.size, "url", downloadURL, "elapsed", time.Since(start))
 	r.report(t.TaskID, &protocol.Result{
 		OK:          true,
 		URL:         downloadURL,
 		Key:         key,
-		Size:        dlResult.Size,
+		Size:        src.size,
 		ContentType: contentType,
 	}, time.Since(start), nil)
 }
@@ -244,12 +300,13 @@ func (r *Runner) Shutdown(ctx context.Context) error {
 	}
 }
 
-func (r *Runner) progress(taskID, stage string, transferred, total int64) {
+func (r *Runner) progress(taskID, stage string, transferred, total int64, detail string) {
 	if err := r.send.SendPayload(protocol.TypeProgress, protocol.Progress{
 		TaskID:      taskID,
 		Stage:       stage,
 		Transferred: transferred,
 		Total:       total,
+		Detail:      detail,
 	}); err != nil {
 		// 进度丢了不影响正确性，只记 debug。
 		r.log.Debug("上报进度失败", "task_id", taskID, "err", err)
@@ -286,10 +343,30 @@ func validateURL(raw string) error {
 	return nil
 }
 
-// filenameOf 取任务指定的文件名，没有则从 URL 路径推断。
+// maxBytesOf 取任务指定的大小上限，没指定则用配置里的默认值。
+func maxBytesOf(t *protocol.Task, fallback int64) int64 {
+	if t.MaxBytes > 0 {
+		return t.MaxBytes
+	}
+	return fallback
+}
+
+// sourceOf 返回任务的来源，只用于日志。
+func sourceOf(t *protocol.Task) string {
+	if t.Kind() == protocol.TypeTaskDocker {
+		return t.Image
+	}
+	return t.URL
+}
+
+// filenameOf 取任务指定的文件名，没有则按类型推断：
+// url 任务取路径最后一段，docker 任务由镜像引用拼出 <名字>_<标签>.tar。
 func filenameOf(t *protocol.Task) string {
 	if t.Filename != "" {
 		return t.Filename
+	}
+	if t.Kind() == protocol.TypeTaskDocker {
+		return docker.Filename(strings.TrimSpace(t.Image))
 	}
 	if u, err := url.Parse(t.URL); err == nil {
 		if name := path.Base(u.Path); name != "" && name != "." && name != "/" {

@@ -44,6 +44,22 @@ const STATUS = {
 /** 未结束的状态，用于判断能否取消、以及统计 daemon 负载。 */
 const ACTIVE_STATUS = [STATUS.QUEUED, STATUS.DISPATCHED, STATUS.RUNNING];
 
+/**
+ * 任务类型。决定 daemon 用哪种方式把内容弄到本地，之后的上传与回报是共用的。
+ * 与 daemon 侧 internal/protocol 的 TypeTask* 常量一一对应。
+ */
+const TASK_TYPE = {
+    // 从 http/https 地址下载文件
+    URL: 'url',
+    // docker pull 拉镜像，再 docker save 导出成 tar
+    DOCKER: 'docker',
+};
+
+const TASK_TYPE_TEXT = {
+    [TASK_TYPE.URL]: '文件下载',
+    [TASK_TYPE.DOCKER]: 'docker 镜像',
+};
+
 /** 任务列表默认返回条数。 */
 const DEFAULT_LIMIT = 50;
 
@@ -55,13 +71,17 @@ export class DaemonHub extends DurableObject {
         this.sql = ctx.storage.sql;
         this.sql.exec(`CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY,
-            url TEXT NOT NULL,
+            type TEXT NOT NULL DEFAULT 'url',
+            url TEXT NOT NULL DEFAULT '',
+            image TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '',
             filename TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL,
             daemon_id TEXT NOT NULL DEFAULT '',
             stage TEXT NOT NULL DEFAULT '',
             transferred INTEGER NOT NULL DEFAULT 0,
             total INTEGER NOT NULL DEFAULT 0,
+            detail TEXT NOT NULL DEFAULT '',
             download_url TEXT NOT NULL DEFAULT '',
             object_key TEXT NOT NULL DEFAULT '',
             size INTEGER NOT NULL DEFAULT 0,
@@ -72,6 +92,28 @@ export class DaemonHub extends DurableObject {
             updated_at INTEGER NOT NULL
         )`);
         this.sql.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks (created_at DESC)`);
+        // 线上已经有 tasks 表了，新加的列只能靠 ALTER TABLE 补。
+        // 新建的表已经带上这些列，这里就是空转
+        this._addMissingColumns({
+            type: `TEXT NOT NULL DEFAULT 'url'`,
+            image: `TEXT NOT NULL DEFAULT ''`,
+            platform: `TEXT NOT NULL DEFAULT ''`,
+            detail: `TEXT NOT NULL DEFAULT ''`,
+        });
+    }
+
+    /**
+     * 给 tasks 表补上缺失的列。构造函数每次换入都会跑，所以必须幂等：
+     * 先查一遍现有列，缺哪个补哪个。
+     */
+    _addMissingColumns(defs) {
+        const existing = new Set(this.sql.exec(`SELECT * FROM tasks LIMIT 0`).columnNames);
+        for (const [name, decl] of Object.entries(defs)) {
+            if (!existing.has(name)) {
+                console.log('给 tasks 表补列', name);
+                this.sql.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${decl}`);
+            }
+        }
     }
 
     /**
@@ -90,6 +132,7 @@ export class DaemonHub extends DurableObject {
             daemonId: '',
             version: '',
             maxConcurrency: 0,
+            capabilities: [],
             connectedAt: now,
             lastSeen: now,
         });
@@ -114,6 +157,7 @@ export class DaemonHub extends DurableObject {
                 daemonId: meta.daemonId,
                 version: meta.version,
                 maxConcurrency: meta.maxConcurrency,
+                capabilities: _capsOf(meta),
                 connectedAt: meta.connectedAt,
                 lastSeen: meta.lastSeen,
                 uptimeMs: now - meta.connectedAt,
@@ -126,24 +170,35 @@ export class DaemonHub extends DurableObject {
 
     /**
      * submitTask 落库一个新任务并尝试立刻下发。
-     * 没有可用 daemon 时任务留在 queued，等下一个 daemon 上线时补发。
+     * 没有能接这类任务的 daemon 时留在 queued，等下一个具备该能力的 daemon 上线时补发。
      */
-    submitTask({ url, filename = '', daemonId = '' }) {
-        // 指定了 daemon 却不在线时直接报错，而不是排队等一个不确定会不会来的实例。
-        if (daemonId && !this._findDaemon(daemonId)) {
-            return { error: `daemon ${daemonId} 不在线` };
+    submitTask({ type = TASK_TYPE.URL, url = '', image = '', platform = '', filename = '', daemonId = '' }) {
+        let ws = null;
+        if (daemonId) {
+            // 指定了 daemon 却不在线（或干不了这活）时直接报错，
+            // 而不是排队等一个不确定会不会来的实例。
+            ws = this._findDaemon(daemonId);
+            if (!ws) {
+                return { error: `daemon ${daemonId} 不在线` };
+            }
+            if (!_supports(_getMeta(ws), type)) {
+                return { error: `daemon ${daemonId} 不支持${TASK_TYPE_TEXT[type] || type}任务` };
+            }
+        } else {
+            ws = this._pickDaemon(type);
         }
+
         const now = Date.now();
         const id = crypto.randomUUID();
         this.sql.exec(
-            `INSERT INTO tasks (id, url, filename, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-            id, url, filename, STATUS.QUEUED, now, now);
+            `INSERT INTO tasks (id, type, url, image, platform, filename, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, type, url, image, platform, filename, STATUS.QUEUED, now, now);
 
-        const ws = daemonId ? this._findDaemon(daemonId) : this._pickDaemon();
         if (ws) {
-            this._dispatch(ws, { id, url, filename });
+            this._dispatch(ws, { id, type, url, image, platform, filename });
         } else {
-            console.log('当前没有 daemon 在线，任务排队', id);
+            console.log('当前没有能接这类任务的 daemon，任务排队', id, type);
         }
         return { task: this._task(id) };
     }
@@ -243,6 +298,8 @@ export class DaemonHub extends DurableObject {
         meta.daemonId = hello.daemon_id || '';
         meta.version = hello.version || '';
         meta.maxConcurrency = hello.max_concurrency || 0;
+        // 老版本 daemon 不上报 capabilities，_capsOf 会兜底成「只支持 url」
+        meta.capabilities = Array.isArray(hello.capabilities) ? hello.capabilities : [];
         if (!meta.daemonId) {
             console.warn('hello 里没有 daemon_id，拒绝连接');
             _closeQuietly(ws, 1008, 'hello 缺少 daemon_id');
@@ -259,9 +316,9 @@ export class DaemonHub extends DurableObject {
                 _closeQuietly(other, CLOSE_REPLACED, '同名 daemon 重新连接');
             }
         }
-        console.log('daemon 上线', meta.daemonId, meta.version, meta.maxConcurrency);
+        console.log('daemon 上线', meta.daemonId, meta.version, meta.maxConcurrency, _capsOf(meta).join(','));
         _send(ws, 'welcome', { server_time: Math.floor(Date.now() / 1000) });
-        this._dispatchQueued(ws, meta.daemonId);
+        this._dispatchQueued(ws, meta);
     }
 
     /** 进度上报：只更新未结束的任务，已取消的任务不会被拉回 running。 */
@@ -271,9 +328,9 @@ export class DaemonHub extends DurableObject {
             return;
         }
         this.sql.exec(
-            `UPDATE tasks SET status = ?, stage = ?, transferred = ?, total = ?, daemon_id = ?, updated_at = ?
+            `UPDATE tasks SET status = ?, stage = ?, transferred = ?, total = ?, detail = ?, daemon_id = ?, updated_at = ?
              WHERE id = ? AND status IN (?, ?, ?)`,
-            STATUS.RUNNING, p.stage || '', p.transferred || 0, p.total || 0, meta.daemonId, Date.now(),
+            STATUS.RUNNING, p.stage || '', p.transferred || 0, p.total || 0, p.detail || '', meta.daemonId, Date.now(),
             p.task_id, STATUS.QUEUED, STATUS.DISPATCHED, STATUS.RUNNING);
     }
 
@@ -298,7 +355,7 @@ export class DaemonHub extends DurableObject {
         }
         const size = p.size || 0;
         this.sql.exec(
-            `UPDATE tasks SET status = ?, stage = '', daemon_id = ?, download_url = ?, object_key = ?, size = ?,
+            `UPDATE tasks SET status = ?, stage = '', detail = '', daemon_id = ?, download_url = ?, object_key = ?, size = ?,
                  content_type = ?, error = ?, elapsed_ms = ?, transferred = ?, total = ?, updated_at = ?
              WHERE id = ?`,
             p.ok ? STATUS.SUCCESS : STATUS.FAILED,
@@ -321,7 +378,10 @@ export class DaemonHub extends DurableObject {
         const meta = _getMeta(ws);
         _send(ws, 'task', {
             task_id: task.id,
-            url: task.url,
+            type: task.type || TASK_TYPE.URL,
+            url: task.url || undefined,
+            image: task.image || undefined,
+            platform: task.platform || undefined,
             filename: task.filename || undefined,
         });
         this.sql.exec(
@@ -330,15 +390,15 @@ export class DaemonHub extends DurableObject {
         console.log('任务已下发', task.id, meta?.daemonId);
     }
 
-    /** daemon 上线后补发排队中的任务。 */
-    _dispatchQueued(ws, daemonId) {
+    /** daemon 上线后补发排队中的任务，只发它接得住的类型。 */
+    _dispatchQueued(ws, meta) {
         const rows = this.sql.exec(
-            `SELECT id, url, filename FROM tasks WHERE status = ? ORDER BY created_at`,
-            STATUS.QUEUED).toArray();
+            `SELECT id, type, url, image, platform, filename FROM tasks WHERE status = ? ORDER BY created_at`,
+            STATUS.QUEUED).toArray().filter(row => _supports(meta, row.type));
         if (!rows.length) {
             return;
         }
-        console.log('补发排队任务', rows.length, '给', daemonId);
+        console.log('补发排队任务', rows.length, '给', meta.daemonId);
         for (const row of rows) {
             this._dispatch(ws, row);
         }
@@ -365,14 +425,14 @@ export class DaemonHub extends DurableObject {
         return null;
     }
 
-    /** 挑一个在途任务最少的 daemon，都没有则返回 null。 */
-    _pickDaemon() {
+    /** 在能接 type 这类任务的 daemon 里挑一个在途任务最少的，都没有则返回 null。 */
+    _pickDaemon(type) {
         const load = this._daemonLoad();
         let best = null;
         let bestKey = null;
         for (const ws of this.ctx.getWebSockets()) {
             const meta = _getMeta(ws);
-            if (!meta?.daemonId) {
+            if (!meta?.daemonId || !_supports(meta, type)) {
                 continue;
             }
             const key = [load.get(meta.daemonId) ?? 0, meta.daemonId];
@@ -406,6 +466,8 @@ export class DaemonHub extends DurableObject {
     }
 }
 
+export { TASK_TYPE };
+
 /** getHub 返回全局唯一的 DaemonHub 实例。 */
 export function getHub(env) {
     return env.FILE_TUNNEL_DAEMON_HUB.get(env.FILE_TUNNEL_DAEMON_HUB.idFromName(HUB_NAME));
@@ -421,13 +483,18 @@ function _toTask(row) {
     const filename = row.filename || _basename(row.object_key);
     return {
         id: row.id,
+        // 老任务是加 type 列之前建的，按 url 处理
+        type: row.type || TASK_TYPE.URL,
         url: row.url,
+        image: row.image || '',
+        platform: row.platform || '',
         filename,
         status: row.status,
         daemonId: row.daemon_id,
         stage: row.stage,
         transferred: row.transferred,
         total: row.total,
+        detail: row.detail || '',
         size: row.size,
         contentType: row.content_type,
         error: row.error,
@@ -437,6 +504,20 @@ function _toTask(row) {
         // 下载地址是 daemon 上传完成后拼好回报的，worker 只负责存和展示
         downloadUrl: row.download_url,
     };
+}
+
+/**
+ * 连接上报的能力列表。老版本 daemon 的 hello 里没有 capabilities 字段，
+ * 按「只会下载文件」处理——它确实也只干这个。
+ */
+function _capsOf(meta) {
+    const caps = meta?.capabilities;
+    return Array.isArray(caps) && caps.length ? caps : [TASK_TYPE.URL];
+}
+
+/** 这个 daemon 接不接得住 type 这类任务。任务类型与能力标识同名。 */
+function _supports(meta, type) {
+    return _capsOf(meta).includes(type || TASK_TYPE.URL);
 }
 
 function _basename(key) {

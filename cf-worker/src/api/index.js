@@ -12,7 +12,8 @@ async function getDaemonList(silent = false) {
     return await _doFetch('/api/daemonList', null, { toast: false, loading: !silent });
 }
 
-// 提交搬运任务
+// 提交搬运任务。payload.type 决定 daemon 怎么取源文件：
+// url 走下载，docker 走 docker pull + docker save
 async function submitTask(payload) {
     return await _doFetch('/api/taskSubmit', payload);
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/config"
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/docker"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/downloader"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/protocol"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/task"
@@ -64,14 +65,16 @@ func run(configPath string) error {
 		return err
 	}
 	dl := downloader.New(cfg.Download)
+	dk, caps := setupDocker(ctx, cfg.Docker, log)
 
 	client := wsclient.New(cfg.Worker, protocol.Hello{
 		DaemonID:       cfg.DaemonID,
 		Version:        version,
 		MaxConcurrency: cfg.Download.MaxConcurrency,
+		Capabilities:   caps,
 	}, log.With("mod", "ws"))
 
-	runner := task.NewRunner(cfg.Download, dl, up, client, log.With("mod", "task"))
+	runner := task.NewRunner(cfg.Download, dl, dk, up, client, log.With("mod", "task"))
 	client.SetHandler(runner)
 
 	runErr := client.Run(ctx)
@@ -84,6 +87,23 @@ func run(configPath string) error {
 	}
 	log.Info("已退出")
 	return runErr
+}
+
+// setupDocker 决定本实例要不要接 docker 镜像任务，并返回上报给 worker 的能力列表。
+// 配置开着但宿主机上 docker 用不了时降级：只记一条 warn，其余任务照常跑。
+func setupDocker(ctx context.Context, cfg config.DockerConfig, log *slog.Logger) (*docker.Puller, []string) {
+	caps := []string{protocol.CapURL}
+	if !cfg.Enabled {
+		log.Info("docker 镜像任务已关闭")
+		return nil, caps
+	}
+	dk := docker.New(cfg)
+	if err := dk.Probe(ctx); err != nil {
+		log.Warn("docker 不可用，本实例不接收镜像任务", "err", err)
+		return nil, caps
+	}
+	log.Info("docker 可用，本实例可接收镜像任务", "binary", cfg.Binary, "platform", cfg.Platform)
+	return dk, append(caps, protocol.CapDocker)
 }
 
 // newLogger 构造输出到 stderr 的结构化日志器。

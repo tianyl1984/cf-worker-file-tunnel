@@ -41,10 +41,25 @@ r2:
 download:
   # 下载落盘目录，留空用系统临时目录。注意预留磁盘空间
   temp_dir: ""
-  # 同时执行的任务数上限
+  # 同时执行的任务数上限。docker 镜像任务也占这个额度
   max_concurrency: 2
   # 单文件大小上限（字节），0 表示不限制
   max_bytes: 0
   timeout: 2h
   progress_interval: 3s
   user_agent: "file-tunnel-daemon"
+
+# docker 镜像任务：docker pull 拉取镜像，docker save 导出成 tar 再上传
+docker:
+  # 关掉后本实例不会向 worker 上报 docker 能力，也就不会收到镜像任务。
+  # 开着但宿主机上 docker 用不了时，启动探测会失败并自动降级，不影响普通下载任务
+  enabled: true
+  # docker 可执行文件，可以写绝对路径
+  binary: "docker"
+  pull_timeout: 1h
+  save_timeout: 1h
+  # 默认 --platform，例如 linux/amd64；留空跟随宿主机架构。任务自带的优先
+  platform: ""
+  # 导出完成后删掉本地镜像，避免磁盘被拉过的镜像堆满。
+  # 宿主机上还跑着用到这些镜像的容器就别开
+  remove_after_save: false

@@ -1,7 +1,13 @@
 <script setup>
 import api from '@/api'
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useConfirm } from '@/composables/useConfirm.js'
+
+// 任务类型。值与 daemon 上报的能力标识同名，用来判断哪个 daemon 接得住
+const TASK_TYPES = [
+    { value: 'url', label: '文件地址', short: '文件' },
+    { value: 'docker', label: 'docker 镜像', short: '镜像' },
+]
 
 // 有任务在跑时刷得勤一点，闲着时慢一点
 const REFRESH_INTERVAL_ACTIVE = 2000
@@ -31,6 +37,8 @@ const STATUS_BADGE = {
 const STAGE_TEXT = {
     download: '下载中',
     upload: '上传中',
+    pull: '拉取镜像',
+    save: '导出镜像',
 }
 
 const { showConfirm } = useConfirm()
@@ -42,10 +50,33 @@ const updatedAt = ref('')
 let timer = null
 
 // 提交表单
-const form = ref({ url: '', filename: '', daemonId: '' })
+const form = ref({ type: 'url', url: '', image: '', platform: '', filename: '', daemonId: '' })
 const submitting = ref(false)
 
 const hasActiveTask = computed(() => taskList.value.some(t => ACTIVE_STATUS.includes(t.status)))
+
+// 老版本 daemon 不上报能力，按「只会下载文件」处理
+const capsOf = (daemon) => (daemon.capabilities?.length ? daemon.capabilities : ['url'])
+
+// 只有装了 docker 的 daemon 才会上报 docker 能力，不能接的别放进下拉框
+const availableDaemons = computed(() => daemonList.value.filter(d => capsOf(d).includes(form.value.type)))
+
+// 切换任务类型后，原来选中的 daemon 可能接不住了，退回自动选择
+watch(availableDaemons, (list) => {
+    if (form.value.daemonId && !list.some(d => d.daemonId === form.value.daemonId)) {
+        form.value.daemonId = ''
+    }
+})
+
+const typeLabel = (type) => TASK_TYPES.find(t => t.value === type)?.short || type
+
+// 任务的来源，docker 任务是镜像引用，其余是源地址
+const sourceOf = (task) => {
+    if (task.type !== 'docker') {
+        return task.url
+    }
+    return task.platform ? `${task.image} (${task.platform})` : task.image
+}
 
 const fetchData = async (silent = false) => {
     let daemonData, taskData
@@ -100,16 +131,21 @@ onMounted(refresh)
 onUnmounted(stopPolling)
 
 const submit = async () => {
+    const isDocker = form.value.type === 'docker'
     const url = form.value.url.trim()
-    if (!url) {
-        alert('请填写下载地址')
+    const image = form.value.image.trim()
+    if (isDocker ? !image : !url) {
+        alert(isDocker ? '请填写镜像名' : '请填写下载地址')
         return
     }
     submitting.value = true
     let data
     try {
         data = await api.submitTask({
-            url,
+            type: form.value.type,
+            url: isDocker ? '' : url,
+            image: isDocker ? image : '',
+            platform: isDocker ? form.value.platform.trim() : '',
             filename: form.value.filename.trim(),
             daemonId: form.value.daemonId,
         })
@@ -120,6 +156,7 @@ const submit = async () => {
         return
     }
     form.value.url = ''
+    form.value.image = ''
     form.value.filename = ''
     await refresh()
 }
@@ -165,7 +202,11 @@ const progressText = (task) => {
     }
     const stage = STAGE_TEXT[task.stage] || '传输中'
     if (!task.total) {
-        return `${stage} ${formatSize(task.transferred)}`
+        // docker 29 起 pull 的输出不带字节数了，这时只有 detail（「已拉取 3/7 层」）能说明还在动
+        if (task.detail) {
+            return `${stage} ${task.detail}`
+        }
+        return task.transferred ? `${stage} ${formatSize(task.transferred)}` : stage
     }
     return `${stage} ${percentOf(task)}% (${formatSize(task.transferred)} / ${formatSize(task.total)})`
 }
@@ -224,22 +265,46 @@ const formatDuration = (ms) => {
             </div>
             <div class="card-body">
                 <div class="form-group">
+                    <label class="form-label">搬什么</label>
+                    <div class="type-switch">
+                        <button v-for="opt in TASK_TYPES" :key="opt.value" class="btn btn-sm"
+                            :class="form.type === opt.value ? 'btn-primary' : 'btn-outline'"
+                            @click="form.type = opt.value">{{ opt.label }}</button>
+                    </div>
+                </div>
+
+                <div v-if="form.type === 'url'" class="form-group">
                     <label class="form-label required">源文件地址</label>
                     <input class="form-input" v-model="form.url" placeholder="https://example.com/movie.mp4"
                         @keyup.enter="submit" />
                     <div class="form-help-text">daemon 会在外网服务器上下载这个地址，再转存到 R2，之后你就能直接下载了</div>
                 </div>
+                <template v-else>
+                    <div class="form-group">
+                        <label class="form-label required">镜像名</label>
+                        <input class="form-input" v-model="form.image" placeholder="nginx:1.27 或 ghcr.io/org/app:v1"
+                            @keyup.enter="submit" />
+                        <div class="form-help-text">daemon 会在外网服务器上 docker pull 拉取镜像，再 docker save 导出成 tar 上传</div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">架构</label>
+                        <input class="form-input" v-model="form.platform" placeholder="留空跟随 daemon 所在机器，如 linux/amd64" />
+                    </div>
+                </template>
+
                 <div class="form-row">
                     <div class="form-col form-group">
                         <label class="form-label">文件名</label>
-                        <input class="form-input" v-model="form.filename" placeholder="留空则从地址推断" />
+                        <input class="form-input" v-model="form.filename"
+                            :placeholder="form.type === 'docker' ? '留空则用 <镜像>_<标签>.tar' : '留空则从地址推断'" />
                     </div>
                     <div class="form-col form-group">
                         <label class="form-label">指定 daemon</label>
                         <!-- form-select 只是加箭头的修饰类，边框圆角在 form-input 上，两个要一起用 -->
                         <select class="form-input form-select" v-model="form.daemonId">
                             <option value="">自动选择（在途任务最少的）</option>
-                            <option v-for="item in daemonList" :key="item.daemonId" :value="item.daemonId">
+                            <!-- 只列接得住当前任务类型的 daemon -->
+                            <option v-for="item in availableDaemons" :key="item.daemonId" :value="item.daemonId">
                                 {{ item.daemonId }}
                             </option>
                         </select>
@@ -279,8 +344,13 @@ const formatDuration = (ms) => {
                         <tbody>
                             <tr v-for="task in taskList" :key="task.id">
                                 <td class="task-column">
-                                    <div class="filename">{{ task.filename || '(待定)' }}</div>
-                                    <div class="source" :title="task.url">{{ task.url }}</div>
+                                    <div class="filename">
+                                        <span v-if="task.type === 'docker'" class="badge badge-secondary type-tag">
+                                            {{ typeLabel(task.type) }}
+                                        </span>
+                                        {{ task.filename || '(待定)' }}
+                                    </div>
+                                    <div class="source" :title="sourceOf(task)">{{ sourceOf(task) }}</div>
                                     <div v-if="task.downloadUrl" class="source" :title="task.downloadUrl">
                                         {{ task.downloadUrl }}
                                     </div>
@@ -336,6 +406,7 @@ const formatDuration = (ms) => {
                             <tr>
                                 <th>daemon</th>
                                 <th class="w-md">版本</th>
+                                <th class="w-md text-nowrap">能接的任务</th>
                                 <th class="w-md text-center text-nowrap">最大并发</th>
                                 <th class="w-md text-center text-nowrap">在途任务</th>
                                 <th class="w-xl">连接时间</th>
@@ -349,6 +420,7 @@ const formatDuration = (ms) => {
                                     {{ item.daemonId }}
                                 </td>
                                 <td>{{ item.version || '-' }}</td>
+                                <td class="text-nowrap">{{ capsOf(item).map(typeLabel).join(' / ') }}</td>
                                 <td class="text-center">{{ item.maxConcurrency || '-' }}</td>
                                 <td class="text-center">{{ item.activeTasks || 0 }}</td>
                                 <td class="text-nowrap">{{ formatTime(item.connectedAt) }}</td>
@@ -419,10 +491,20 @@ const formatDuration = (ms) => {
     background-color: var(--color-success);
 }
 
+.type-switch {
+    display: flex;
+    gap: var(--spacing-2);
+}
+
 .filename {
     font-weight: 500;
     color: var(--color-gray-900);
     word-break: break-all;
+}
+
+.type-tag {
+    margin-right: var(--spacing-2);
+    font-weight: 400;
 }
 
 .source {
