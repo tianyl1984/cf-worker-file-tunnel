@@ -9,6 +9,9 @@ const TASK_TYPES = [
     { value: 'docker', label: 'docker 镜像', short: '镜像' },
 ]
 
+// docker 镜像可选的架构，留空表示跟随 daemon 所在机器
+const PLATFORMS = ['linux/amd64', 'linux/arm64', 'linux/arm/v7', 'linux/386', 'linux/ppc64le', 'linux/s390x']
+
 // 有任务在跑时刷得勤一点，闲着时慢一点
 const REFRESH_INTERVAL_ACTIVE = 2000
 const REFRESH_INTERVAL_IDLE = 10000
@@ -265,7 +268,6 @@ const formatDuration = (ms) => {
             </div>
             <div class="card-body">
                 <div class="form-group">
-                    <label class="form-label">搬什么</label>
                     <div class="type-switch">
                         <button v-for="opt in TASK_TYPES" :key="opt.value" class="btn btn-sm"
                             :class="form.type === opt.value ? 'btn-primary' : 'btn-outline'"
@@ -288,7 +290,11 @@ const formatDuration = (ms) => {
                     </div>
                     <div class="form-group">
                         <label class="form-label">架构</label>
-                        <input class="form-input" v-model="form.platform" placeholder="留空跟随 daemon 所在机器，如 linux/amd64" />
+                        <!-- form-select 只是加箭头的修饰类，边框圆角在 form-input 上，两个要一起用 -->
+                        <select class="form-input form-select" v-model="form.platform">
+                            <option value="">跟随 daemon 所在机器</option>
+                            <option v-for="item in PLATFORMS" :key="item" :value="item">{{ item }}</option>
+                        </select>
                     </div>
                 </template>
 
