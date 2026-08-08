@@ -24,8 +24,7 @@ var version = "dev"
 const usage = `ftc —— file-tunnel 命令行客户端
 
 用法:
-  ftc get <地址> [选项]        提交一个文件下载任务
-  ftc docker <镜像> [选项]     提交一个 docker 镜像任务
+  ftc get <地址或镜像> [选项]  搬运一个文件/镜像，搬完直接下载到本地
   ftc status <任务ID>          查看任务状态
   ftc list                     列出 daemon 上还留着的任务
   ftc cancel <任务ID>          取消一个在途任务
@@ -33,8 +32,17 @@ const usage = `ftc —— file-tunnel 命令行客户端
   ftc init [路径]              生成配置模板
   ftc version                  打印版本
 
+目标是 http/https 开头的就下载文件，其余一律当 docker 镜像拉取并导出成 tar：
+  ftc get https://example.com/movie.mp4
+  ftc get nginx:1.27
+
+get 默认会一路做到底：提交 -> 盯进度 -> 从桶里把文件拉到当前目录 -> 提醒一声。
+只要地址不要文件就加 -no-download，换个落地位置用 -o。
+
 常用选项（各子命令的 -h 里有全部）:
   -config PATH   指定配置文件
+  -o PATH        文件存到哪，可以是文件路径或目录
+  -no-download   不下载到本地，只给出下载地址
   -no-wait       提交完就返回，不等任务结束
   -json          以 JSON 输出，便于脚本处理
 
@@ -75,8 +83,6 @@ func run(ctx context.Context, cmd string, args []string) error {
 	switch cmd {
 	case "get":
 		return cmdGet(ctx, args)
-	case "docker":
-		return cmdDocker(ctx, args)
 	case "status":
 		return cmdStatus(ctx, args)
 	case "list":

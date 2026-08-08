@@ -240,8 +240,15 @@ internal/notify/      结束提醒：系统通知，弹不出来就响铃
   与 `internal/httpapi.TaskState`。client 是独立 module，import 不到 daemon 的 internal 包，
   只能照抄一份——**daemon 那边改了字段，这里要跟着改**，否则 JSON 解码会静默丢字段。
 - 认证 token 与 daemon 的 `worker.token` 是同一个（daemon 直连接口就是拿它校验的）。
-- **输出分流**：说明与进度走 stderr，stdout 只留一个能直接用的值（完成时是下载地址，
-  `-no-wait` 时是任务 ID）。加输出时别破坏这条，`URL=$(ftc get ...)` 靠它工作。
+- **只有一个提交命令 `ftc get <目标>`，任务类型由 `taskTypeOf` 自动判断**：`http://` / `https://`
+  开头的是 url 任务，其余一律当 docker 镜像。加新任务类型时改这里，别再拆出独立子命令。
+- **`get` 默认走完全程**：搬到桶里之后接着把文件拉到本地（`client.Download`），
+  这一步走桶的公开地址、**不带 token**。`-no-download` 关掉它。
+  下载用的是 `Client.file` 而不是 `Client.http`——后者带 30s 总超时，大文件必被切断；
+  前者只限响应头超时。先写 `.part` 再改名，失败/截断都会把半截文件删掉。
+- **输出分流**：说明与进度走 stderr，stdout 只留一个能直接用的值（下到本地了是本地路径，
+  `-no-download` 是下载地址，`-no-wait` 是任务 ID）。加输出时别破坏这条，`F=$(ftc get ...)` 靠它工作。
+  `status` / `list` 是给人看的表格，脚本取值走 `-json`。
 - 子命令的参数解析走 `parseArgs` 而不是直接 `fs.Parse`：标准库的 flag 碰到第一个位置参数就停，
   而 `ftc get <地址> -no-wait` 是最自然的写法，`parseArgs` 循环解析把两种顺序都兜住。
 - 退出码：`0` 成功、`1` 客户端或调用出错、`2` 任务本身失败或被取消（`errTaskFailed`）。

@@ -23,7 +23,10 @@ const maxErrorBody = 8 << 10
 type Client struct {
 	base  string
 	token string
-	http  *http.Client
+	// http 调 daemon 的接口，带总超时——这些都是小请求，卡住就是出问题了。
+	http *http.Client
+	// file 从桶里下文件，只限响应头超时：大文件传几十分钟很正常，不能有总超时。
+	file *http.Client
 }
 
 // New 创建客户端。server 是 daemon 的地址，例如 http://127.0.0.1:8080。
@@ -42,10 +45,13 @@ func New(server, token string, timeout time.Duration) (*Client, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("token 未配置")
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = timeout
 	return &Client{
 		base:  base,
 		token: token,
 		http:  &http.Client{Timeout: timeout},
+		file:  &http.Client{Transport: tr},
 	}, nil
 }
 

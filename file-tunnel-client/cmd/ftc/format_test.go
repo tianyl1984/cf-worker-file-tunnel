@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -94,6 +96,67 @@ func TestFormatElapsed(t *testing.T) {
 		if got := formatElapsed(in); got != want {
 			t.Errorf("formatElapsed(%d) = %q, 期望 %q", in, got, want)
 		}
+	}
+}
+
+func TestTaskTypeOf(t *testing.T) {
+	url := []string{
+		"https://example.com/f.zip",
+		"http://example.com/f.zip",
+		"HTTPS://EXAMPLE.COM/F.ZIP",
+		"  https://example.com/f.zip  ",
+	}
+	for _, s := range url {
+		if got := taskTypeOf(s); got != "url" {
+			t.Errorf("taskTypeOf(%q) = %q, 期望 url", s, got)
+		}
+	}
+	// 镜像引用不带协议，冒号后面是标签不是端口协议，不会被认成地址
+	images := []string{"nginx", "nginx:1.27", "ghcr.io/org/app:v1", "registry.example.com:5000/app:v1"}
+	for _, s := range images {
+		if got := taskTypeOf(s); got != "docker" {
+			t.Errorf("taskTypeOf(%q) = %q, 期望 docker", s, got)
+		}
+	}
+}
+
+func TestLocalPathFor(t *testing.T) {
+	const url = "https://files.example.com/files/direct-1/movie.mp4"
+
+	// 不指定 -o：用地址里的文件名，存在当前目录
+	if got, err := localPathFor(url, ""); err != nil || got != "movie.mp4" {
+		t.Errorf("默认落地路径 = %q, err=%v", got, err)
+	}
+
+	// -o 指到一个已存在的目录：目录 + 推断出的文件名
+	dir := t.TempDir()
+	if got, err := localPathFor(url, dir); err != nil || got != filepath.Join(dir, "movie.mp4") {
+		t.Errorf("-o 目录时落地路径 = %q, err=%v", got, err)
+	}
+
+	// -o 指到具体文件：原样用，父目录不存在就建出来
+	target := filepath.Join(dir, "sub", "my.mp4")
+	if got, err := localPathFor(url, target); err != nil || got != target {
+		t.Errorf("-o 文件时落地路径 = %q, err=%v", got, err)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "sub")); err != nil || !info.IsDir() {
+		t.Error("-o 指定的父目录应被建出来")
+	}
+
+	// 末尾带分隔符的当目录，即使还不存在
+	trailing := filepath.Join(dir, "out") + string(filepath.Separator)
+	if got, err := localPathFor(url, trailing); err != nil || got != filepath.Join(dir, "out", "movie.mp4") {
+		t.Errorf("-o 末尾带分隔符时落地路径 = %q, err=%v", got, err)
+	}
+}
+
+func TestDownloadText(t *testing.T) {
+	if got := downloadText(512, 1024); got != "下载到本地  50.0%  512 B/1.0 KB" {
+		t.Errorf("有总量时 = %q", got)
+	}
+	// 源站没给 Content-Length 时只能报已下多少
+	if got := downloadText(2048, 0); got != "下载到本地  2.0 KB" {
+		t.Errorf("没总量时 = %q", got)
 	}
 }
 
