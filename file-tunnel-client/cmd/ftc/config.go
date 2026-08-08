@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-client/internal/config"
 )
@@ -46,7 +47,8 @@ func cmdConfig(ctx context.Context, args []string) error {
 
 	source := cfg.Path()
 	if source == "" {
-		source = "（没找到配置文件，全部来自默认值与环境变量）"
+		// 没找到就把找过哪些地方摊开说，省得对着「怎么没读到我的配置」猜
+		source = "（没找到，全部来自默认值与环境变量；找过 " + strings.Join(config.SearchPaths(), "、") + "）"
 	}
 	printTable(os.Stdout, [][]string{
 		{"配置文件", source},

@@ -17,8 +17,12 @@ import (
 	"time"
 )
 
-// DefaultFileName 是配置文件名，在当前目录和用户配置目录下都用它。
+// DefaultFileName 是配置文件名，在当前目录、二进制所在目录和用户配置目录下都认它。
 const DefaultFileName = "file-tunnel-client.json"
+
+// PortableFileName 是二进制旁边额外认的一个名字。
+// 把 ftc 和配置放同一个目录拷来拷去（绿色版）时，叫 config.json 更顺手。
+const PortableFileName = "config.json"
 
 // Config 是客户端的完整配置。
 type Config struct {
@@ -86,21 +90,45 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// FindFile 按「环境变量 -> 当前目录 -> 用户配置目录」的顺序找配置文件，
-// 都没有则返回空串。
+// FindFile 找配置文件：先看 FTC_CONFIG，再按 SearchPaths 的顺序挨个试，
+// 都没有则返回空串（允许纯靠环境变量跑）。
 func FindFile() string {
 	if v := os.Getenv("FTC_CONFIG"); v != "" {
 		return v
 	}
-	if _, err := os.Stat(DefaultFileName); err == nil {
-		return DefaultFileName
-	}
-	if p := UserConfigPath(); p != "" {
-		if _, err := os.Stat(p); err == nil {
+	for _, p := range SearchPaths() {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p
 		}
 	}
 	return ""
+}
+
+// SearchPaths 返回自动查找的候选路径，按优先级从高到低：
+// 当前目录 -> 二进制所在目录 -> 用户配置目录。
+// 二进制所在目录是为了「把 ftc 和配置放一块拷走」这种用法：装到哪都不用再配环境变量。
+func SearchPaths() []string {
+	paths := []string{DefaultFileName}
+	if dir := BinaryDir(); dir != "" {
+		paths = append(paths, filepath.Join(dir, DefaultFileName), filepath.Join(dir, PortableFileName))
+	}
+	if p := UserConfigPath(); p != "" {
+		paths = append(paths, p)
+	}
+	return paths
+}
+
+// BinaryDir 返回当前可执行文件所在目录，取不到时返回空串。
+// 走一次 EvalSymlinks：ftc 常常是被软链到 PATH 上的，要的是真身旁边那个目录。
+func BinaryDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe)
 }
 
 // UserConfigPath 返回用户配置目录下的配置路径，例如 ~/.config/file-tunnel-client.json。

@@ -46,7 +46,8 @@ get 默认会一路做到底：提交 -> 盯进度 -> 从桶里把文件拉到�
   -no-wait       提交完就返回，不等任务结束
   -json          以 JSON 输出，便于脚本处理
 
-配置文件按「-config -> FTC_CONFIG -> ./file-tunnel-client.json -> 用户配置目录」的顺序查找，
+配置文件按「-config -> FTC_CONFIG -> 当前目录 -> ftc 所在目录 -> 用户配置目录」的顺序查找
+（文件名 file-tunnel-client.json，ftc 旁边也认 config.json），ftc config 能看到找过哪些地方。
 server / token 也可以用 FTC_SERVER / FTC_TOKEN 环境变量覆盖。
 
 退出码: 0 成功；1 客户端或调用出错；2 任务本身失败或被取消。`

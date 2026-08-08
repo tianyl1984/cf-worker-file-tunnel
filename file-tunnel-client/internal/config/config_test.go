@@ -138,3 +138,53 @@ func TestFindFilePrefersCurrentDir(t *testing.T) {
 		t.Errorf("FTC_CONFIG 应优先, 得到 %q", got)
 	}
 }
+
+func TestSearchPathsIncludesBinaryDir(t *testing.T) {
+	dir := BinaryDir()
+	if dir == "" {
+		t.Skip("取不到可执行文件路径")
+	}
+	paths := SearchPaths()
+	// 顺序是：当前目录 -> 二进制所在目录（两个名字）-> 用户配置目录
+	if paths[0] != DefaultFileName {
+		t.Errorf("当前目录应排第一, 得到 %q", paths[0])
+	}
+	want := map[string]bool{
+		filepath.Join(dir, DefaultFileName):  false,
+		filepath.Join(dir, PortableFileName): false,
+	}
+	for _, p := range paths {
+		if _, ok := want[p]; ok {
+			want[p] = true
+		}
+	}
+	for p, found := range want {
+		if !found {
+			t.Errorf("候选路径里少了 %q: %v", p, paths)
+		}
+	}
+}
+
+func TestFindFileInBinaryDir(t *testing.T) {
+	// 换到一个空目录，确保只可能命中二进制旁边那份
+	t.Chdir(t.TempDir())
+	t.Setenv("FTC_CONFIG", "")
+
+	dir := BinaryDir()
+	path := filepath.Join(dir, PortableFileName)
+	if _, err := os.Stat(path); err == nil {
+		t.Skipf("%s 已存在，跳过以免覆盖", path)
+	}
+	if err := os.WriteFile(path, []byte(`{"server":"http://a","token":"t"}`), 0o600); err != nil {
+		t.Skipf("二进制目录不可写: %v", err)
+	}
+	defer os.Remove(path)
+
+	if got := FindFile(); got != path {
+		t.Errorf("应找到二进制旁边的配置, 得到 %q", got)
+	}
+	cfg, err := Load("")
+	if err != nil || cfg.Server != "http://a" {
+		t.Errorf("加载二进制旁边的配置失败: %+v %v", cfg, err)
+	}
+}

@@ -64,8 +64,19 @@ ftc config            # 看当前生效的配置，顺手探活
 | `poll_interval` | 等待任务完成时的轮询间隔，默认 `2s` |
 | `notify` | 结束时怎么提醒：`auto`（默认，能弹系统通知就弹，不能就响铃）/ `desktop` / `bell` / `off` |
 
-查找顺序：`-config 参数` -> `FTC_CONFIG` -> `./file-tunnel-client.json` -> 用户配置目录
-（mac 是 `~/Library/Application Support/`，Linux 是 `~/.config/`）。
+查找顺序：
+
+| 顺序 | 位置 | 文件名 |
+| --- | --- | --- |
+| 1 | `-config` 参数 | 你指定的路径 |
+| 2 | `FTC_CONFIG` 环境变量 | 同上 |
+| 3 | 当前目录 | `file-tunnel-client.json` |
+| 4 | **`ftc` 所在目录** | `file-tunnel-client.json` 或 `config.json` |
+| 5 | 用户配置目录（mac `~/Library/Application Support/`，Linux `~/.config/`） | `file-tunnel-client.json` |
+
+第 4 条是为了「把 `ftc` 和配置放同一个目录整体拷走」这种绿色用法：拷到哪台机器都能直接跑，
+不用另配环境变量。`ftc` 被软链到 PATH 上也没问题，找的是软链指向的真身旁边那个目录。
+`ftc config` 会显示这次读的是哪个文件；没读到时会把找过的位置都列出来。
 
 也可以完全不写配置文件，全靠环境变量：`FTC_SERVER`、`FTC_TOKEN`、`FTC_NOTIFY`、
 `FTC_TIMEOUT`、`FTC_POLL_INTERVAL`（优先级高于配置文件）。**token 走环境变量更安全**——
