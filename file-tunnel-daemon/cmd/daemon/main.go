@@ -18,6 +18,7 @@ import (
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/config"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/docker"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/downloader"
+	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/httpapi"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/protocol"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/task"
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/uploader"
@@ -29,6 +30,10 @@ var version = "dev"
 
 // shutdownTimeout 收到退出信号后等待在途任务收尾的时间。
 const shutdownTimeout = 30 * time.Second
+
+// httpShutdownTimeout 直连模式停止接收新请求后，等待在途 HTTP 请求结束的时间。
+// 接口都是「提交/查询」这类快请求，不需要留太久。
+const httpShutdownTimeout = 5 * time.Second
 
 func main() {
 	var (
@@ -77,9 +82,27 @@ func run(configPath string) error {
 	runner := task.NewRunner(cfg.Download, dl, dk, up, client, log.With("mod", "task"))
 	client.SetHandler(runner)
 
+	// 直连模式：daemon 自己开一个 HTTP 端口收任务，与 worker 长连接并存，
+	// 共用同一个 runner（也就共用并发额度）。端口占不上直接退出，不静默降级。
+	var httpSrv *httpapi.Server
+	if cfg.HTTP.Enabled {
+		httpSrv = httpapi.New(cfg.HTTP, cfg.Worker.Token, runner, log.With("mod", "http"))
+		if err := httpSrv.Start(); err != nil {
+			return err
+		}
+	}
+
 	runErr := client.Run(ctx)
 
-	// 连接循环结束后，给在途任务一段时间收尾。
+	// 先关掉入口，不再受理新任务，再给在途任务留时间收尾。
+	if httpSrv != nil {
+		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), httpShutdownTimeout)
+		if err := httpSrv.Shutdown(httpCtx); err != nil {
+			log.Warn("直连模式未能正常关闭", "err", err)
+		}
+		cancelHTTP()
+	}
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := runner.Shutdown(shutdownCtx); err != nil {

@@ -27,6 +27,7 @@ type Config struct {
 	R2       R2Config       `yaml:"r2"`
 	Download DownloadConfig `yaml:"download"`
 	Docker   DockerConfig   `yaml:"docker"`
+	HTTP     HTTPConfig     `yaml:"http"`
 }
 
 // WorkerConfig 与 cloudflare worker 建立 WebSocket 长连接的参数。
@@ -101,6 +102,20 @@ type DockerConfig struct {
 	RemoveAfterSave bool `yaml:"remove_after_save"`
 }
 
+// HTTPConfig 直连模式：daemon 自己监听一个 HTTP 端口收任务，不经过 worker。
+// 认证复用 worker.token，所以开启它不需要额外的密钥。
+type HTTPConfig struct {
+	// Enabled 是否开启直连模式。默认关闭——端口一开就等于把 daemon 暴露出去了。
+	Enabled bool `yaml:"enabled"`
+	// Addr 监听地址，例如 127.0.0.1:8080（只给本机）或 :8080（对外）。
+	Addr string `yaml:"addr"`
+	// ReadHeaderTimeout 读请求头的超时，挡住慢连接占着不放。
+	ReadHeaderTimeout Duration `yaml:"read_header_timeout"`
+	// TaskTTL 终态任务在内存里保留多久。直连模式的任务状态只在内存里，
+	// 进程重启就没了，查不到的任务一律当作不存在。
+	TaskTTL Duration `yaml:"task_ttl"`
+}
+
 // Default 返回一份带默认值的配置。
 func Default() *Config {
 	return &Config{
@@ -128,6 +143,12 @@ func Default() *Config {
 			Binary:      "docker",
 			PullTimeout: Duration(time.Hour),
 			SaveTimeout: Duration(time.Hour),
+		},
+		HTTP: HTTPConfig{
+			Enabled:           false,
+			Addr:              "127.0.0.1:8080",
+			ReadHeaderTimeout: Duration(10 * time.Second),
+			TaskTTL:           Duration(24 * time.Hour),
 		},
 	}
 }
@@ -182,6 +203,9 @@ func applyEnv(cfg *Config) {
 	setStr(&cfg.Download.TempDir, "FTD_TEMP_DIR")
 	setInt(&cfg.Download.MaxConcurrency, "FTD_MAX_CONCURRENCY")
 	setInt64(&cfg.Download.MaxBytes, "FTD_MAX_BYTES")
+
+	setBool(&cfg.HTTP.Enabled, "FTD_HTTP_ENABLED")
+	setStr(&cfg.HTTP.Addr, "FTD_HTTP_ADDR")
 
 	setBool(&cfg.Docker.Enabled, "FTD_DOCKER_ENABLED")
 	setStr(&cfg.Docker.Binary, "FTD_DOCKER_BINARY")
@@ -248,6 +272,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Docker.Enabled && strings.TrimSpace(c.Docker.Binary) == "" {
 		errs = append(errs, errors.New("docker.binary 未配置（或把 docker.enabled 设为 false）"))
+	}
+	if c.HTTP.Enabled && strings.TrimSpace(c.HTTP.Addr) == "" {
+		errs = append(errs, errors.New("http.addr 未配置（或把 http.enabled 设为 false）"))
 	}
 	return errors.Join(errs...)
 }

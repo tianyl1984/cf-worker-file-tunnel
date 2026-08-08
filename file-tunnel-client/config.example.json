@@ -1,0 +1,7 @@
+{
+  "server": "http://127.0.0.1:8080",
+  "token": "",
+  "timeout": "30s",
+  "poll_interval": "2s",
+  "notify": "auto"
+}

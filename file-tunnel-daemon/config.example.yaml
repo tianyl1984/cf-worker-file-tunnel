@@ -49,6 +49,18 @@ download:
   progress_interval: 3s
   user_agent: "file-tunnel-daemon"
 
+# 直连模式：daemon 自己监听一个 HTTP 端口收任务，不经过 worker。
+# 认证复用上面的 worker.token，不用额外配密钥。与 worker 长连接并存，
+# 共用 download.max_concurrency 的并发额度。接口见 README
+http:
+  # 默认关闭。端口一开就等于把 daemon 暴露出去了，确认要用再打开
+  enabled: false
+  # 127.0.0.1:8080 只给本机；要给外部调用就写 :8080，并自己在前面挡一层（防火墙/反代）
+  addr: "127.0.0.1:8080"
+  read_header_timeout: 10s
+  # 终态任务在内存里保留多久。直连模式的任务状态不落盘，进程重启就没了
+  task_ttl: 24h
+
 # docker 镜像任务：docker pull 拉取镜像，docker save 导出成 tar 再上传
 docker:
   # 关掉后本实例不会向 worker 上报 docker 能力，也就不会收到镜像任务。

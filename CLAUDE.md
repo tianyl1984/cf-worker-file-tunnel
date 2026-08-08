@@ -16,14 +16,19 @@
 | `url` | 从 http/https 地址下载 | 源文件 |
 | `docker` | `docker pull` 拉镜像，再 `docker save` 导出 | `<镜像>_<标签>.tar` |
 
-## 两个部署单元
+## 三个部署单元
 
-仓库是 monorepo，两部分独立部署、独立技术栈：
+仓库是 monorepo，各部分独立部署、独立技术栈：
 
 | 目录 | 是什么 | 部署到 |
 | --- | --- | --- |
 | `cf-worker/` | Vue 3 前端 + cloudflare worker 后端，同一个 worker 里同时托管静态资源和 API | Cloudflare Workers |
 | `file-tunnel-daemon/` | Go 守护进程，负责实际的下载与 R2 上传 | 自有外网服务器 |
+| `file-tunnel-client/` | Go 命令行客户端 `ftc`，直接调 daemon 的 HTTP 接口，不经过 worker | 用户自己的机器 |
+
+两个 Go 目录是**两个独立的 module**（各有 `go.mod`），因此 client 引不到 daemon 的 `internal` 包，
+共同的消息结构只能各存一份（见下面 client 的约定）。根目录的 `go.work` 只是让编辑器同时认出两个
+module，构建与测试都不依赖它。
 
 ### 数据流
 
@@ -41,6 +46,10 @@
                                                     │
                                                     └── 点击下载：直连 R2 公开域名
 ```
+
+还有一条旁路（可选，默认关闭）：daemon 开着 `http.enabled` 时自己监听一个 HTTP 端口，
+`ftc`（`file-tunnel-client/`）直接把任务提交给它，**完全不经过 worker**，
+任务状态只存在 daemon 内存里，网页端看不到这些任务。
 
 三个关键设计决定：
 
@@ -62,7 +71,9 @@
 - `cf-worker/`：鉴权、路由分发、KV 读写、daemon 长连接（`DaemonHub`）、任务提交/列表/取消/删除、
   按 daemon 能力分派任务。`server/dataUtil.js` 是从别的项目带过来的遗留文件，与本项目无关。
 - `file-tunnel-daemon/`：连接、下载、docker 拉取导出、上传（含分片上传进度、下载地址生成）、
-  任务编排、配置、测试都已完成。
+  任务编排、配置、测试都已完成。另外有一个可选的**直连模式**（`http.enabled`）：
+  daemon 自己监听 HTTP 端口收任务，不经过 worker，给脚本调用用。
+- `file-tunnel-client/`：命令行客户端 `ftc`，提交/查询/取消/等待完成/结束提醒都已完成。
 - 可以再做的：任务记录的定期清理（现在只能手动删）、下载失败的自动重试、R2 对象的过期策略。
 
 ## cf-worker
@@ -143,6 +154,7 @@ internal/downloader/  下载到本地临时文件，带进度回调与大小上�
 internal/docker/      调 docker CLI 拉镜像并导出 tar，解析 pull 输出换算进度
 internal/uploader/    S3 兼容接口直传 R2，大文件分片
 internal/task/        任务编排：并发控制、取消、取到本地 -> 上传 -> 回报
+internal/httpapi/     直连模式：自己监听 HTTP 端口收任务，任务状态存内存
 ```
 
 ### 约定
@@ -165,6 +177,12 @@ internal/task/        任务编排：并发控制、取消、取到本地 -> 上
   断线时在途任务继续跑，回报消息留在发送队列里，重连后补发。
 - `runner.fetch` 是两类任务的分叉点，往下（上传、回报、取消、并发控制）全部共用。
   **加新任务类型就是在这里加一个分支**，再补上 `validate` / `filenameOf` / 能力上报。
+- **任务有两个入口，共用一个 `task.Runner`**：worker 长连接下发的走 `HandleMessage` -> `accept`，
+  直连模式（`internal/httpapi`）走 `Runner.Submit`。区别只有两点：`accept` 校验失败是回报一条失败
+  结果（worker 要靠它置终态），`Submit` 是直接返回错误让 HTTP 层回 400；`Submit` 传进来的 sink
+  登记在 `runner.sinks` 里，这个任务的进度与终态就只发给它，不会跑到 worker 去。
+  所以**新增回报类消息时要走 `r.sinkOf(taskID)`，别直接用 `r.send`**，否则直连任务的消息会漏给 worker。
+  两个入口共用同一个信号量，`download.max_concurrency` 是全局额度。
 - docker 走 CLI 而不是 Engine API：部署机上本来就有 docker，CLI 天然复用宿主机的登录凭据
   与代理设置。`Probe` 在启动时探测一次，用不了就不上报 docker 能力（而不是启动失败）。
 - **docker pull 的进度只能报层数**。`internal/docker/progress.go` 解析非 TTY 下的逐行输出，
@@ -175,6 +193,11 @@ internal/task/        任务编排：并发控制、取消、取到本地 -> 上
   改这里的正则务必拿真实输出验证，别只信老文档。
 - `docker save` 阶段有真实的字节进度，分母取 `docker image inspect` 的镜像体积（各层解压后之和，
   与 tar 体积很接近但不完全相等），所以回调里用 `max(total, written)` 兜住超出的部分。
+- 直连模式（`http.enabled`）是给脚本调用准备的第二个入口：`POST /api/tasks` 提交、
+  `GET /api/tasks/{id}` 轮询、完成后从 `url` 字段拿下载地址。**认证复用 `worker.token`**，
+  不另配密钥。它的任务状态只在内存里（`httpapi.Store`，兼作 `task.Sender`），进程重启就没了，
+  worker 侧也看不到这些任务——两套任务列表互不相干，别指望在网页上管理直连任务。
+  默认关闭，`addr` 默认只监听 `127.0.0.1`。
 - 注释和错误信息用中文，与 `cf-worker` 侧保持一致。
 - 二进制名统一是 `file_tunnel_daemon`（Makefile 的 `BIN_NAME`、`install.sh`、systemd unit 三处一致）。
 - `install.sh` 生成的 unit 文件是**每次安装都重写**的，改部署行为要改脚本里的 `install_unit`，
@@ -187,11 +210,49 @@ internal/task/        任务编排：并发控制、取消、取到本地 -> 上
 - `internal/uploader` 用的 `feature/s3/manager` 已被 AWS 标记 deprecated，
   官方替代 `feature/s3/transfermanager` 目前还是 v0.x，暂不迁移。IDE 里的 deprecated 提示可忽略。
 
+## file-tunnel-client
+
+命令行客户端 `ftc`，封装 daemon 直连模式的 HTTP 接口。
+
+### 命令
+
+```sh
+cd file-tunnel-client
+make all       # fmt + vet + test + build
+make install   # 装到 GOBIN，装完直接敲 ftc
+./bin/ftc get https://example.com/f.zip
+```
+
+### 结构
+
+```
+cmd/ftc/              入口：子命令分发、参数解析、进度与结果显示
+internal/client/      HTTP 接口封装（types.go 是与 daemon 的 JSON 契约）
+internal/config/      配置加载：JSON 文件 + FTC_ 环境变量
+internal/notify/      结束提醒：系统通知，弹不出来就响铃
+```
+
+### 约定
+
+- **不引任何第三方库**。配置用 JSON（不是 daemon 那边的 YAML，因为标准库只有 JSON 解析器）、
+  HTTP 用 `net/http`、提醒用 `os/exec`。`go.mod` 里没有 `require` 段是有意为之，别为了省几行破掉它。
+- `internal/client/types.go` 是**跨 module 的契约**，对应 daemon 的 `internal/protocol.Task`
+  与 `internal/httpapi.TaskState`。client 是独立 module，import 不到 daemon 的 internal 包，
+  只能照抄一份——**daemon 那边改了字段，这里要跟着改**，否则 JSON 解码会静默丢字段。
+- 认证 token 与 daemon 的 `worker.token` 是同一个（daemon 直连接口就是拿它校验的）。
+- **输出分流**：说明与进度走 stderr，stdout 只留一个能直接用的值（完成时是下载地址，
+  `-no-wait` 时是任务 ID）。加输出时别破坏这条，`URL=$(ftc get ...)` 靠它工作。
+- 子命令的参数解析走 `parseArgs` 而不是直接 `fs.Parse`：标准库的 flag 碰到第一个位置参数就停，
+  而 `ftc get <地址> -no-wait` 是最自然的写法，`parseArgs` 循环解析把两种顺序都兜住。
+- 退出码：`0` 成功、`1` 客户端或调用出错、`2` 任务本身失败或被取消（`errTaskFailed`）。
+- 提醒失败绝不影响主流程：`notify` 包里所有错误都吞掉，弹不出系统通知就退化成响铃。
+- 注释和错误信息用中文，与仓库其余部分一致。
+
 ## 需要注意的坑
 
 - **CI 只部署 worker**。`.github/workflows/build.yml` 用 `paths` 过滤，只有 `cf-worker/**` 变动才触发部署；
-  `file-tunnel-daemon` 目前没有 CI。注意 `defaults.run.working-directory` 对 `uses:` 的 action 不生效，
+  `file-tunnel-daemon` 和 `file-tunnel-client` 目前都没有 CI。注意 `defaults.run.working-directory` 对 `uses:` 的 action 不生效，
   wrangler-action 必须单独写 `workingDirectory`。
 - **CI 用 `bun install --frozen-lockfile`**，所以 `cf-worker/bun.lock` 必须跟 `package.json` 保持同步。
   改完依赖记得把更新后的 lockfile 一起提交，否则 CI 会直接失败。
-- 提交前请确保 `cd file-tunnel-daemon && make all` 通过。
+- 提交前请确保动过的 Go module `make all` 通过（`file-tunnel-daemon` / `file-tunnel-client`）。

@@ -1,10 +1,22 @@
 package task
 
 import (
+	"context"
+	"log/slog"
 	"testing"
 
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/protocol"
 )
+
+// recordSender 记录收到的回报，用来确认消息发给了正确的出口。
+type recordSender struct {
+	types []string
+}
+
+func (s *recordSender) SendPayload(msgType string, _ any) error {
+	s.types = append(s.types, msgType)
+	return nil
+}
 
 func TestValidateURL(t *testing.T) {
 	ok := []string{"https://a.com/f.zip", "http://a.com/f.zip"}
@@ -40,6 +52,35 @@ func TestFilenameOf(t *testing.T) {
 		if got := filenameOf(c.task); got != c.want {
 			t.Errorf("filenameOf(%+v) = %q, 期望 %q", c.task, got, c.want)
 		}
+	}
+}
+
+// 直连模式提交的任务，进度与终态只能发给它自己登记的出口，不能漏给 worker。
+func TestReportRoutesToSink(t *testing.T) {
+	toWorker := &recordSender{}
+	toDirect := &recordSender{}
+	r := &Runner{
+		send:    toWorker,
+		log:     slog.New(slog.DiscardHandler),
+		running: make(map[string]context.CancelFunc),
+		sinks:   map[string]Sender{"direct-1": toDirect},
+	}
+
+	r.progress("direct-1", protocol.StageDownload, 1, 2, "")
+	r.report("direct-1", &protocol.Result{OK: true}, 0, nil)
+	r.report("ws-1", &protocol.Result{OK: true}, 0, nil)
+
+	if len(toDirect.types) != 2 {
+		t.Errorf("直连任务的回报应全部落到自己的出口, 得到 %v", toDirect.types)
+	}
+	if len(toWorker.types) != 1 || toWorker.types[0] != protocol.TypeResult {
+		t.Errorf("没登记出口的任务才发给 worker, 得到 %v", toWorker.types)
+	}
+
+	// 任务结束后出口要被清掉，否则任务表会一直被引用着
+	r.finish("direct-1")
+	if _, ok := r.sinks["direct-1"]; ok {
+		t.Error("finish 应清掉任务的回报出口")
 	}
 }
 

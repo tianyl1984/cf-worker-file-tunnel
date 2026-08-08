@@ -32,3 +32,6 @@ coverage
 # wrangler files
 .wrangler
 .dev.vars*
+
+# go.work 本身是提交的（让编辑器同时认出两个 module），但校验和文件不用
+go.work.sum

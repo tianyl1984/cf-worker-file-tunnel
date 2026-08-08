@@ -22,7 +22,8 @@ import (
 	"github.com/tianyl1984/cf-worker-file-tunnel/file-tunnel-daemon/internal/uploader"
 )
 
-// Sender 是 runner 回报消息的出口，由 wsclient.Client 实现。
+// Sender 是 runner 回报消息的出口。
+// worker 下发的任务回报给 wsclient.Client，直连模式的任务回报给它自己的内存任务表。
 type Sender interface {
 	SendPayload(msgType string, payload any) error
 }
@@ -43,6 +44,9 @@ type Runner struct {
 	mu sync.Mutex
 	// running 记录在途任务的取消函数，用于响应 cancel 指令并做重复投递去重。
 	running map[string]context.CancelFunc
+	// sinks 记录任务各自的回报出口，没登记的走 send（也就是回报给 worker）。
+	// 直连模式提交的任务在这里登记自己的内存任务表，进度和终态就不会跑到 worker 去。
+	sinks map[string]Sender
 	// wg 跟踪所有在途任务，供优雅退出等待。
 	wg sync.WaitGroup
 }
@@ -58,6 +62,7 @@ func NewRunner(cfg config.DownloadConfig, dl *downloader.Downloader, dk *docker.
 		log:     log,
 		sem:     make(chan struct{}, cfg.MaxConcurrency),
 		running: make(map[string]context.CancelFunc),
+		sinks:   make(map[string]Sender),
 	}
 }
 
@@ -84,7 +89,7 @@ func (r *Runner) HandleMessage(ctx context.Context, env *protocol.Envelope) erro
 		if err := env.DecodePayload(&c); err != nil {
 			return fmt.Errorf("解析 cancel: %w", err)
 		}
-		r.cancel(c.TaskID)
+		r.Cancel(c.TaskID)
 		return nil
 
 	default:
@@ -107,7 +112,8 @@ func (r *Runner) OnDisconnected(err error) {
 	}
 }
 
-// accept 校验并启动一个任务。
+// accept 校验并启动一条 worker 下发的任务。
+// 参数不合法时不返回错误，而是回报一条失败结果——worker 侧要靠它把任务置为终态。
 func (r *Runner) accept(t *protocol.Task) error {
 	if t.TaskID == "" {
 		return errors.New("task_id 为空")
@@ -116,7 +122,25 @@ func (r *Runner) accept(t *protocol.Task) error {
 		r.report(t.TaskID, nil, 0, err)
 		return nil
 	}
+	r.start(t, nil)
+	return nil
+}
 
+// Submit 是直连模式的受理入口：校验不过就直接返回错误给调用方（HTTP 层据此回 400），
+// 受理之后的进度与终态都回报给 sink，不会发给 worker。
+func (r *Runner) Submit(t *protocol.Task, sink Sender) error {
+	if t.TaskID == "" {
+		return errors.New("task_id 为空")
+	}
+	if err := r.validate(t); err != nil {
+		return err
+	}
+	r.start(t, sink)
+	return nil
+}
+
+// start 启动一个已通过校验的任务。sink 为 nil 表示回报给 worker。
+func (r *Runner) start(t *protocol.Task, sink Sender) {
 	// 用任务自身的 ctx 而不是连接 ctx，断线不影响在途任务。
 	taskCtx, cancel := context.WithCancel(context.Background())
 
@@ -125,9 +149,12 @@ func (r *Runner) accept(t *protocol.Task) error {
 		r.mu.Unlock()
 		cancel()
 		r.log.Info("任务已在执行，忽略重复下发", "task_id", t.TaskID)
-		return nil
+		return
 	}
 	r.running[t.TaskID] = cancel
+	if sink != nil {
+		r.sinks[t.TaskID] = sink
+	}
 	r.mu.Unlock()
 
 	r.wg.Add(1)
@@ -145,7 +172,6 @@ func (r *Runner) accept(t *protocol.Task) error {
 		}
 		r.execute(taskCtx, t)
 	}()
-	return nil
 }
 
 // validate 按任务类型做下发前的参数校验。
@@ -256,8 +282,8 @@ func (r *Runner) execute(ctx context.Context, t *protocol.Task) {
 	}, time.Since(start), nil)
 }
 
-// cancel 取消一个在途任务。任务不存在时忽略。
-func (r *Runner) cancel(taskID string) {
+// Cancel 取消一个在途任务。任务不存在时忽略。
+func (r *Runner) Cancel(taskID string) {
 	r.mu.Lock()
 	cancel, ok := r.running[taskID]
 	r.mu.Unlock()
@@ -269,14 +295,25 @@ func (r *Runner) cancel(taskID string) {
 	cancel()
 }
 
-// finish 从在途表中移除任务。
+// finish 从在途表中移除任务。终态回报在这之前已经发出去了，所以能一起清掉回报出口。
 func (r *Runner) finish(taskID string) {
 	r.mu.Lock()
 	if cancel, ok := r.running[taskID]; ok {
 		cancel()
 		delete(r.running, taskID)
 	}
+	delete(r.sinks, taskID)
 	r.mu.Unlock()
+}
+
+// sinkOf 取任务的回报出口，没登记过的（也就是 worker 下发的）走默认出口。
+func (r *Runner) sinkOf(taskID string) Sender {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, ok := r.sinks[taskID]; ok {
+		return s
+	}
+	return r.send
 }
 
 // Shutdown 取消所有在途任务并等待它们退出，或直到 ctx 超时。
@@ -301,7 +338,7 @@ func (r *Runner) Shutdown(ctx context.Context) error {
 }
 
 func (r *Runner) progress(taskID, stage string, transferred, total int64, detail string) {
-	if err := r.send.SendPayload(protocol.TypeProgress, protocol.Progress{
+	if err := r.sinkOf(taskID).SendPayload(protocol.TypeProgress, protocol.Progress{
 		TaskID:      taskID,
 		Stage:       stage,
 		Transferred: transferred,
@@ -320,7 +357,7 @@ func (r *Runner) report(taskID string, result *protocol.Result, elapsed time.Dur
 	}
 	result.TaskID = taskID
 	result.ElapsedMS = elapsed.Milliseconds()
-	if sendErr := r.send.SendPayload(protocol.TypeResult, result); sendErr != nil {
+	if sendErr := r.sinkOf(taskID).SendPayload(protocol.TypeResult, result); sendErr != nil {
 		r.log.Error("上报任务结果失败", "task_id", taskID, "err", sendErr)
 	}
 }
