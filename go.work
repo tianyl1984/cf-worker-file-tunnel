@@ -1,8 +1,9 @@
-// 仓库里有两个独立的 go module（daemon 与 client），go.work 只是为了让编辑器
-// 同时认出它们；两个模块各自的构建、测试、发布都不依赖这个文件。
+// 仓库里有三个独立的 go module（daemon、client 与 uploader），go.work 只是为了让编辑器
+// 同时认出它们；各模块自己的构建、测试、发布都不依赖这个文件。
 go 1.26.3
 
 use (
 	./file-tunnel-client
 	./file-tunnel-daemon
+	./file-tunnel-uploader
 )

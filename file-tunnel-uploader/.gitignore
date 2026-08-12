@@ -1,0 +1,3 @@
+bin/
+# 本地配置里有 R2 密钥，别提交
+config.yaml

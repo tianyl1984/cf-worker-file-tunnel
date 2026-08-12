@@ -1,0 +1,26 @@
+# ftu 配置样例
+#
+# 格式与 file-tunnel-daemon 的 config.yaml 完全一致，ftu 只读其中的 r2 段，
+# 所以部署机上那份 daemon 配置可以直接拿来用：
+#   ftu -config /etc/file_tunnel_daemon/config.yaml ./movie.mp4
+#
+# 密钥建议留空，改用环境变量注入，避免明文落盘：
+#   FTU_R2_ACCESS_KEY_ID / FTU_R2_SECRET_ACCESS_KEY
+# （daemon 的 FTD_R2_ACCESS_KEY_ID / FTD_R2_SECRET_ACCESS_KEY 同样认，FTU_ 优先）
+
+r2:
+  # cloudflare 账号 ID，用于推导 endpoint；也可直接填 endpoint
+  account_id: ""
+  endpoint: ""
+  bucket: "file-tunnel"
+  access_key_id: ""
+  secret_access_key: ""
+  # 未用 -key 指定时，对象键为 <key_prefix>/<文件名>
+  key_prefix: "files"
+  # 桶的公开访问地址（必填）：自定义域名，或在 cloudflare 后台开启 r2.dev 后给的地址。
+  # 上传完成后 ftu 用「public_base_url + / + 对象键」拼出下载链接打到 stdout
+  public_base_url: "https://files.example.com"
+  # 分片大小（字节），16 MiB
+  part_size: 16777216
+  # 单文件分片上传并发数
+  concurrency: 4

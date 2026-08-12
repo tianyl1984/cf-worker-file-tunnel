@@ -16,7 +16,7 @@
 | `url` | 从 http/https 地址下载 | 源文件 |
 | `docker` | `docker pull` 拉镜像，再 `docker save` 导出 | `<镜像>_<标签>.tar` |
 
-## 三个部署单元
+## 四个部署单元
 
 仓库是 monorepo，各部分独立部署、独立技术栈：
 
@@ -25,10 +25,11 @@
 | `cf-worker/` | Vue 3 前端 + cloudflare worker 后端，同一个 worker 里同时托管静态资源和 API | Cloudflare Workers |
 | `file-tunnel-daemon/` | Go 守护进程，负责实际的下载与 R2 上传 | 自有外网服务器 |
 | `file-tunnel-client/` | Go 命令行客户端 `ftc`，直接调 daemon 的 HTTP 接口，不经过 worker | 用户自己的机器 |
+| `file-tunnel-uploader/` | Go 命令行工具 `ftu`，把一个本地文件传到 R2，不连 worker 也不连 daemon | 任何手边有文件的机器 |
 
-两个 Go 目录是**两个独立的 module**（各有 `go.mod`），因此 client 引不到 daemon 的 `internal` 包，
-共同的消息结构只能各存一份（见下面 client 的约定）。根目录的 `go.work` 只是让编辑器同时认出两个
-module，构建与测试都不依赖它。
+三个 Go 目录是**三个独立的 module**（各有 `go.mod`），互相引不到对方的 `internal` 包，
+共用的结构只能各存一份（client 的消息结构、uploader 的 R2 上传逻辑，见各自的约定）。
+根目录的 `go.work` 只是让编辑器同时认出它们，构建与测试都不依赖它。
 
 ### 数据流
 
@@ -74,6 +75,7 @@ module，构建与测试都不依赖它。
   任务编排、配置、测试都已完成。另外有一个可选的**直连模式**（`http.enabled`）：
   daemon 自己监听 HTTP 端口收任务，不经过 worker，给脚本调用用。
 - `file-tunnel-client/`：命令行客户端 `ftc`，提交/查询/取消/等待完成/结束提醒都已完成。
+- `file-tunnel-uploader/`：命令行工具 `ftu`，上传单个本地文件到 R2 并打印下载地址，已完成。
 - 可以再做的：任务记录的定期清理（现在只能手动删）、下载失败的自动重试、R2 对象的过期策略。
 
 ## cf-worker
@@ -255,11 +257,48 @@ internal/notify/      结束提醒：系统通知，弹不出来就响铃
 - 提醒失败绝不影响主流程：`notify` 包里所有错误都吞掉，弹不出系统通知就退化成响铃。
 - 注释和错误信息用中文，与仓库其余部分一致。
 
+## file-tunnel-uploader
+
+命令行工具 `ftu`：把一个本地文件传到 R2，打印出公开下载地址。文件已经在手边了，
+所以既不连 worker 也不连 daemon，没有任务、没有下载、没有长连接。
+
+### 命令
+
+```sh
+cd file-tunnel-uploader
+make all       # fmt + vet + test + build
+make install   # 装到 GOBIN，装完直接敲 ftu
+./bin/ftu -config config.yaml ./movie.mp4
+```
+
+### 结构
+
+```
+cmd/ftu/              入口：参数解析、进度显示
+internal/config/      配置加载：YAML（格式与 daemon 一致）+ FTU_/FTD_ 环境变量
+internal/uploader/    S3 兼容接口直传 R2，大文件分片
+```
+
+### 约定
+
+- **配置文件格式与 daemon 完全一致**，只读其中的 `r2` 段，其余（`worker` / `download` /
+  `docker` / `http`）读到了忽略掉，所以部署机上那份 `config.yaml` 可以直接拿来用。
+  **daemon 的 `R2Config` 改了字段，这里要跟着改**——两个 module 各存一份，没有编译期约束。
+- `internal/uploader` 是从 daemon 的同名包抄过来的（独立 module 引不到对方的 `internal`）。
+  上传逻辑、`Content-Disposition`、进度截断这些坑两边一模一样，**改了一边记得看另一边**。
+  唯一的差别是 `BuildKey`：daemon 是 `<前缀>/<任务ID>/<文件名>`，ftu 没有任务的概念，
+  是 `<前缀>/<文件名>`，同名文件传两次直接覆盖，要区分靠 `-key`。
+- 环境变量每项都认两个名字：`FTU_` 是自己的，`FTD_` 与 daemon 同名（`FTU_` 优先）。
+  部署机上已经为 daemon 注入过密钥的话，ftu 不用再配一遍。
+- **输出分流**：说明与进度走 stderr，stdout 只有下载地址那一行，`URL=$(ftu ...)` 靠它工作。
+- 注释和错误信息用中文，与仓库其余部分一致。
+
 ## 需要注意的坑
 
 - **CI 只部署 worker**。`.github/workflows/build.yml` 用 `paths` 过滤，只有 `cf-worker/**` 变动才触发部署；
-  `file-tunnel-daemon` 和 `file-tunnel-client` 目前都没有 CI。注意 `defaults.run.working-directory` 对 `uses:` 的 action 不生效，
+  三个 Go module（`file-tunnel-daemon` / `file-tunnel-client` / `file-tunnel-uploader`）目前都没有 CI。注意 `defaults.run.working-directory` 对 `uses:` 的 action 不生效，
   wrangler-action 必须单独写 `workingDirectory`。
 - **CI 用 `bun install --frozen-lockfile`**，所以 `cf-worker/bun.lock` 必须跟 `package.json` 保持同步。
   改完依赖记得把更新后的 lockfile 一起提交，否则 CI 会直接失败。
-- 提交前请确保动过的 Go module `make all` 通过（`file-tunnel-daemon` / `file-tunnel-client`）。
+- 提交前请确保动过的 Go module `make all` 通过
+  （`file-tunnel-daemon` / `file-tunnel-client` / `file-tunnel-uploader`）。
