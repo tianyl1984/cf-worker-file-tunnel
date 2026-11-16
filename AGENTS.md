@@ -1,7 +1,3 @@
-# CLAUDE.md
-
-本文件为在此仓库工作的 Claude Code 提供指引。
-
 ## 项目是什么
 
 一条「文件搬运通道」：用户在网页上提交一个搬运任务，部署在外网服务器上的守护进程把内容取到本地，
@@ -11,21 +7,21 @@
 
 任务分两类（`type` 字段），区别只在「怎么把内容弄到本地」，上传与回报是共用的：
 
-| type | daemon 做什么 | 产物 |
-| --- | --- | --- |
-| `url` | 从 http/https 地址下载 | 源文件 |
+| type     | daemon 做什么                               | 产物                |
+| -------- | ------------------------------------------- | ------------------- |
+| `url`    | 从 http/https 地址下载                      | 源文件              |
 | `docker` | `docker pull` 拉镜像，再 `docker save` 导出 | `<镜像>_<标签>.tar` |
 
 ## 四个部署单元
 
 仓库是 monorepo，各部分独立部署、独立技术栈：
 
-| 目录 | 是什么 | 部署到 |
-| --- | --- | --- |
-| `cf-worker/` | Vue 3 前端 + cloudflare worker 后端，同一个 worker 里同时托管静态资源和 API | Cloudflare Workers |
-| `file-tunnel-daemon/` | Go 守护进程，负责实际的下载与 R2 上传 | 自有外网服务器 |
-| `file-tunnel-client/` | Go 命令行客户端 `ftc`，直接调 daemon 的 HTTP 接口，不经过 worker | 用户自己的机器 |
-| `file-tunnel-uploader/` | Go 命令行工具 `ftu`，把一个本地文件传到 R2，不连 worker 也不连 daemon | 任何手边有文件的机器 |
+| 目录                    | 是什么                                                                      | 部署到               |
+| ----------------------- | --------------------------------------------------------------------------- | -------------------- |
+| `cf-worker/`            | Vue 3 前端 + cloudflare worker 后端，同一个 worker 里同时托管静态资源和 API | Cloudflare Workers   |
+| `file-tunnel-daemon/`   | Go 守护进程，负责实际的下载与 R2 上传                                       | 自有外网服务器       |
+| `file-tunnel-client/`   | Go 命令行客户端 `ftc`，直接调 daemon 的 HTTP 接口，不经过 worker            | 用户自己的机器       |
+| `file-tunnel-uploader/` | Go 命令行工具 `ftu`，把一个本地文件传到 R2，不连 worker 也不连 daemon       | 任何手边有文件的机器 |
 
 三个 Go 目录是**三个独立的 module**（各有 `go.mod`），互相引不到对方的 `internal` 包，
 共用的结构只能各存一份（client 的消息结构、uploader 的 R2 上传逻辑，见各自的约定）。
