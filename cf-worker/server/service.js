@@ -62,7 +62,7 @@ export default {
 
     // 任务列表（含进度与下载地址）
     async taskList(body, env, ctx) {
-        return await getHub(env).listTasks({ limit: body?.limit });
+        return await getHub(env).listTasks({ limit: body?.limit, cursor: body?.cursor });
     },
 
     // 按提交时返回的任务 ID 查询进度和下载地址

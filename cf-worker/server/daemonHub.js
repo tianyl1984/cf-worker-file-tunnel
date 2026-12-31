@@ -203,12 +203,28 @@ export class DaemonHub extends DurableObject {
         return { task: this._task(id) };
     }
 
-    /** listTasks 按创建时间倒序返回任务。 */
-    listTasks({ limit = DEFAULT_LIMIT } = {}) {
+    /** 同一毫秒内用 ID 排序。游标包含两个值，上一页的末条记录被删除后仍能继续。 */
+    listTasks({ limit = DEFAULT_LIMIT, cursor = '' } = {}) {
+        const count = Math.min(Math.max(Math.trunc(Number(limit)) || DEFAULT_LIMIT, 1), 200);
+        const before = [];
+        if (cursor !== '') {
+            const match = typeof cursor === 'string' && /^(\d+):([a-zA-Z0-9_-]+)$/.exec(cursor);
+            if (!match || !Number.isSafeInteger(Number(match[1]))) {
+                return { error: '任务列表游标无效' };
+            }
+            before.push(Number(match[1]), match[2]);
+        }
+        const where = before.length ? 'WHERE (created_at, id) < (?, ?)' : '';
         const rows = this.sql.exec(
-            `SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?`,
-            Math.min(Math.max(Number(limit) || DEFAULT_LIMIT, 1), 200)).toArray();
-        return { list: rows.map(_toTask), serverTime: Date.now() };
+            `SELECT * FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
+            ...before, count + 1).toArray();
+        let nextCursor = '';
+        if (rows.length > count) {
+            rows.pop();
+            const last = rows.at(-1);
+            nextCursor = `${last.created_at}:${last.id}`;
+        }
+        return { list: rows.map(_toTask), nextCursor, serverTime: Date.now() };
     }
 
     getTask(taskId) {

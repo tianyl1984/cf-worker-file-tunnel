@@ -42,6 +42,14 @@ curl -fsS "$HOST/api/taskGet" \
 - 当状态为 `failed` 或 `canceled` 时，停止轮询。失败原因见 `task.error`。
 - 缺少 ID 或找不到任务时，响应顶层有 `error` 字段。未通过鉴权时返回 `error: 302`。
 
+### 查询全部任务
+
+`POST /api/taskList` 按创建时间从新到旧返回所有状态的任务，同一毫秒内按 ID 倒序。
+每页默认 50 条，最多 200 条。首个请求发送 `{"limit":200}`，读取响应中的 `list`。
+若 `nextCursor` 非空，将其原样作为下一次请求的 `cursor`，例如
+`{"limit":200,"cursor":"<上次返回的 nextCursor>"}`。返回空字符串表示已读完。
+翻页期间新增的较新任务可从第一页重新查询。Gearbox 用户可直接运行 `gearbox tunnel --list` 自动翻页。
+
 本地 `bun run dev` 会跳过鉴权。运行 `bun run test` 可构建 Worker 并使用 Wrangler 的本地
 KV、Durable Object 和模拟 daemon 验证接口。
 

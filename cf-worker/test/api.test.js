@@ -43,6 +43,32 @@ test('taskGet 拒绝无效 ID，区分不存在的任务', async () => {
     assert.equal((await post('taskGet', { taskId: 'unknown' })).error, '任务不存在');
 });
 
+test('taskList 可跨过 200 条限制，同一毫秒的任务和翻页时的增删不影响定位', async t => {
+    const empty = await post('taskList');
+    assert.deepEqual(empty.list, []);
+    assert.equal(empty.nextCursor, '');
+    const sql = await server.getWorker().getDurableObjectStorage('DaemonHub', { name: 'hub' });
+    t.after(() => sql.exec("DELETE FROM tasks WHERE id LIKE 'page-%'"));
+    await sql.exec(`WITH RECURSIVE seq(n) AS (
+        SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 201
+    ) INSERT INTO tasks (id, status, created_at, updated_at)
+        SELECT printf('page-%03d', n), 'success', 1000, 1000 FROM seq`);
+    assert.equal((await post('taskList')).list.length, 50);
+    const first = await post('taskList', { limit: 300 });
+    assert.deepEqual(first.list.map(task => task.id),
+        Array.from({ length: 200 }, (_, i) => 'page-' + String(201 - i).padStart(3, '0')));
+    assert.ok(first.nextCursor);
+    assert.equal((await post('taskDelete', { taskId: first.list.at(-1).id })).ok, true);
+    await sql.exec(`INSERT INTO tasks (id, status, created_at, updated_at)
+        VALUES ('page-new', 'queued', 1001, 1001), ('page-old', 'failed', 999, 999)`);
+    const last = await post('taskList', { limit: 2, cursor: first.nextCursor });
+    assert.deepEqual(last.list.map(task => task.id), ['page-001', 'page-old']);
+    assert.equal(last.nextCursor, '');
+    for (const cursor of ['invalid', 123, '9999999999999999999:id']) {
+        assert.equal((await post('taskList', { cursor })).error, '任务列表游标无效');
+    }
+});
+
 test('按 ID 查询任务进度，成功后返回 daemon 上报的下载地址', async t => {
     const { task } = await post('taskSubmit', { url: 'https://source.example/file.zip' });
     const taskId = task.id;
