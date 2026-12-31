@@ -65,6 +65,15 @@ export default {
         return await getHub(env).listTasks({ limit: body?.limit });
     },
 
+    // 按提交时返回的任务 ID 查询进度和下载地址
+    async taskGet(body, env, ctx) {
+        const taskId = body?.taskId ?? body?.id;
+        if (typeof taskId !== 'string' || !taskId.trim()) {
+            return { error: '请提供有效的任务 ID' };
+        }
+        return await getHub(env).getTask(taskId.trim());
+    },
+
     // 取消一个在途任务
     async taskCancel(body, env, ctx) {
         return await getHub(env).cancelTask((body?.taskId || '').trim());

@@ -211,6 +211,11 @@ export class DaemonHub extends DurableObject {
         return { list: rows.map(_toTask), serverTime: Date.now() };
     }
 
+    getTask(taskId) {
+        const task = this._task(taskId);
+        return task ? { task } : { error: '任务不存在' };
+    }
+
     /**
      * cancelTask 取消任务：还没下发的直接置为 canceled，已下发的同时通知 daemon。
      * daemon 随后回报的失败结果不会覆盖 canceled 状态。
@@ -502,7 +507,7 @@ function _toTask(row) {
         createdAt: row.created_at,
         updatedAt: row.updated_at,
         // 下载地址是 daemon 上传完成后拼好回报的，worker 只负责存和展示
-        downloadUrl: row.download_url,
+        downloadUrl: row.status === STATUS.SUCCESS ? row.download_url : '',
     };
 }
 

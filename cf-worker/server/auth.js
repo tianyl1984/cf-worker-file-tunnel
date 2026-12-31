@@ -50,8 +50,9 @@ async function checkAuth(req, env, ctx) {
 }
 
 async function _checkToken(req, env) {
-    const url = new URL(req.url);
-    const token = url.searchParams.get('token');
+    // 两种传法共用 api-token。显式传了 Bearer 时不再尝试 URL 中的 token。
+    const bearer = req.headers.get('Authorization')?.match(/^Bearer(?:\s+(.+))?$/i);
+    const token = bearer ? bearer[1] : new URL(req.url).searchParams.get('token');
     if (!token) {
         return false;
     }
@@ -59,8 +60,7 @@ async function _checkToken(req, env) {
     if (!tokenData) {
         return false;
     }
-    const tokenSet = new Set(tokenData.split(','));
-    return tokenSet.has(token);
+    return tokenData.split(',').some(value => value.trim() === token);
 }
 
 async function logoutResp(req, env) {

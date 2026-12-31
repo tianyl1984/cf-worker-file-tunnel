@@ -6,6 +6,7 @@
 	"scripts": {
 		"dev": "export VITE_DEV_MODE=true; vite",
 		"build": "vite build",
+		"test": "VITE_DEV_MODE=false bun run build && NODE_ENV=test node --test",
 		"preview": "bun run build && wrangler dev",
 		"deploy": "bun run build && wrangler deploy"
 	},
